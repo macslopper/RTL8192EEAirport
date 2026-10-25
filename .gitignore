@@ -1,0 +1,19 @@
+# macOS metadata
+.DS_Store
+
+# Build output and generated sources
+build/
+*.o
+*.dSYM/
+
+# Built/signed kext bundles. The staged RTL8192EE.kext is referenced by the
+# AuxKC on this machine; keep it on disk, but do not track it.
+# WARNING: do not run `git clean -fdx` here: it would delete the staged bundle.
+RTL8192EE.kext*
+*.kext/
+
+# Built status tool (source is tracked)
+tools/rtl8192ee-status
+
+# Logs
+*.log
