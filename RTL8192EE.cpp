@@ -23,8 +23,12 @@ extern const UInt8  gRTL8192EEFw[];
 extern const UInt32 gRTL8192EEFwLen;
 }
 
+#ifdef RTL8192EE_NATIVE
+#define super IO80211Controller
+#else
 #define super IOEthernetController
-OSDefineMetaClassAndStructors(RTL8192EE, IOEthernetController);
+#endif
+OSDefineMetaClassAndStructors(RTL8192EE, RTL8192EE_BASE);
 
 // File-scope counters (constant-init, kext-safe).
 static bool gLoggedDrop = false;
@@ -196,6 +200,15 @@ bool RTL8192EE::start(IOService *provider) {
 
     hwBringUp();
 
+#ifdef RTL8192EE_NATIVE
+    fAirIf = nullptr;
+    fEthIf = nullptr;
+    fNativePower = false;
+    if (!nativeAttachSkywalk()) {
+        IOLog("RTL8192EE: nativeAttachSkywalk failed\n");
+        goto fail;
+    }
+#else
     if (!publishOurMediumDictionary()) {
         IOLog("RTL8192EE: publishMediumDictionary failed\n");
         goto fail;
@@ -204,6 +217,7 @@ bool RTL8192EE::start(IOService *provider) {
         IOLog("RTL8192EE: attachNetInterface failed\n");
         goto fail;
     }
+#endif
 
     registerService();
     IOLog("RTL8192EE: started v0.11.0. Tables applied, radio tuned, passive listen on enable. "
@@ -232,11 +246,15 @@ void RTL8192EE::stop(IOService *provider) {
     hwQuiesce();
     destroyInterruptSource();
     freeDmaRings();
+#ifdef RTL8192EE_NATIVE
+    nativeDetachSkywalk();
+#else
     if (fNetIf) {
         detachInterface(fNetIf);
         fNetIf->release();
         fNetIf = nullptr;
     }
+#endif
     pciRelease();
     if (fPciDevice) {
         fPciDevice->release();
@@ -2304,7 +2322,12 @@ IOReturn RTL8192EE::connectSsidInternal(const char *ssid, UInt8 ssidLen,
     bool wantWpa2 = (passphrase != nullptr);
     if (!ssid || ssidLen == 0 || ssidLen > 32)
         return kIOReturnBadArgument;
-    if (wantWpa2 && !((passLen >= 8 && passLen <= 63) || passLen == 64)) {
+#ifdef RTL8192EE_NATIVE
+    if (wantWpa2 && !fNativePmkJoin &&
+#else
+    if (wantWpa2 &&
+#endif
+        !((passLen >= 8 && passLen <= 63) || passLen == 64)) {
         IOLog("RTL8192EE: WPA2 passphrase length %u invalid (8..63 or 64 hex)\n",
               passLen);
         return kIOReturnBadArgument;
@@ -2421,6 +2444,15 @@ IOReturn RTL8192EE::connectSsidInternal(const char *ssid, UInt8 ssidLen,
             fWpaStatus = 0x04;
             return kIOReturnUnsupported;
         }
+#ifdef RTL8192EE_NATIVE
+        if (fNativePmkJoin) {
+            if (!fPmkValid) {
+                fWpaStatus = 0x01;
+                return kIOReturnBadArgument;
+            }
+            IOLog("RTL8192EE: WPA2 connect: using PMK supplied by airportd\n");
+        } else
+#endif
         if (!derivePmk(passphrase, passLen, (const UInt8 *)ssid, ssidLen)) {
             fWpaStatus = 0x01;
             return kIOReturnBadArgument;
@@ -3657,7 +3689,7 @@ bool RTL8192EE::attachNetInterface() {
     // doRegister=true: register immediately so the interface matches to
     // IONetworkStack and appears as enX. (v0.2.1 passed false, leaving it
     // !registered/!matched and invisible.) Link stays DOWN until v0.3.
-    if (!attachInterface(&fNetIf, true)) {
+    if (!IONetworkController::attachInterface(&fNetIf, true)) {
         IOLog("RTL8192EE: attachInterface failed\n");
         return false;
     }

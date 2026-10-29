@@ -1,0 +1,1327 @@
+//
+//  RTL8192EEAirport.cpp
+//  Native macOS IO80211Family station path for the RTL8192EE (10EC:818B).
+//
+//  This file is only compiled into RTL8192EEAirport.kext
+//  (-DRTL8192EE_NATIVE). The same hardware/MLME implementation in
+//  RTL8192EE.cpp is shared with the validated Ethernet-mode kext; only the
+//  service/control plane differs. The macOS 26 (Tahoe) IO80211 ABI used here
+//  is declared by the reverse-engineered headers in native/include/Airport
+//  (GPL-2.0, AirportItlwm project, qcwap/钟先耀). The implementation below
+//  was written for this driver.
+//
+//  Design: macOS (airportd) owns scanning policy, 802.11i/RSNA, Keychain
+//  storage, auto-join and roaming. This kext executes scan/join/key-install
+//  requests and moves frames; it does not run its own supplicant.
+//
+
+#include "RTL8192EE.h"
+#include "RTL8192EEAirportInterface.hpp"
+
+#include <IOKit/network/IOEthernetInterface.h>
+#include <IOKit/network/IOOutputQueue.h>
+#include <kern/thread.h>
+#include <string.h>
+
+// ---------------------------------------------------------------------------
+// Ethernet wrapper handed to the BSD stack.
+//
+// IO80211Family v2 keeps the BSD interface (enX) separate from the Skywalk
+// interface used for control. This wrapper is what IONetworkController
+// attaches/registers; the controller delivers RX mbufs through it exactly
+// like the validated Ethernet path does.
+// ---------------------------------------------------------------------------
+
+class RTL8192EEAirportEthInterface : public IOEthernetInterface {
+    OSDeclareDefaultStructors(RTL8192EEAirportEthInterface)
+
+public:
+    virtual bool initWithSkywalk(IONetworkController *controller,
+                                 IO80211SkywalkInterface *skywalk);
+    virtual IOReturn attachToDataLinkLayer(IOOptionBits options,
+                                           void *parameter) APPLE_KEXT_OVERRIDE;
+
+    IO80211SkywalkInterface *fSkywalk;
+};
+
+OSDefineMetaClassAndStructors(RTL8192EEAirportEthInterface, IOEthernetInterface);
+
+bool RTL8192EEAirportEthInterface::initWithSkywalk(
+        IONetworkController *controller, IO80211SkywalkInterface *skywalk) {
+    if (!IOEthernetInterface::init(controller))
+        return false;
+    fSkywalk = skywalk;
+    return true;
+}
+
+IOReturn RTL8192EEAirportEthInterface::attachToDataLinkLayer(
+        IOOptionBits options, void *parameter) {
+    IOReturn ret = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
+    if (ret != kIOReturnSuccess)
+        IOLog("RTL8192EEAirport: attachToDataLinkLayer failed 0x%x\n", ret);
+    return ret;
+}
+
+// ---------------------------------------------------------------------------
+// Skywalk/control interface.
+// ---------------------------------------------------------------------------
+
+#define super IO80211InfraProtocol
+OSDefineMetaClassAndStructors(RTL8192EEAirportInterface, IO80211InfraProtocol);
+
+bool RTL8192EEAirportInterface::init(IOService *provider) {
+    if (!IO80211InfraInterface::init())
+        return false;
+    instance = OSDynamicCast(RTL8192EE, provider);
+    if (!instance) {
+        IOLog("RTL8192EEAirport: interface provider is not RTL8192EE\n");
+        return false;
+    }
+    fScanReported = false;
+    fLastJoinOk = false;
+    fAuthLower = APPLE80211_AUTHTYPE_OPEN;
+    fAuthUpper = APPLE80211_AUTHTYPE_NONE;
+    fVoluntaryDisconnect = false;
+    return true;
+}
+
+IOReturn RTL8192EEAirportInterface::getSSID(apple80211_ssid_data *sd) {
+    if (!sd)
+        return kIOReturnBadArgument;
+    memset(sd, 0, sizeof(*sd));
+    sd->version = APPLE80211_VERSION;
+    if (instance && instance->fNativeAssociated) {
+        UInt8 len = instance->fNativeSsidLen;
+        if (len > APPLE80211_MAX_SSID_LEN)
+            len = APPLE80211_MAX_SSID_LEN;
+        memcpy(sd->ssid_bytes, instance->fNativeSsid, len);
+        sd->ssid_len = len;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getAUTH_TYPE(apple80211_authtype_data *ad) {
+    if (!ad)
+        return kIOReturnBadArgument;
+    memset(ad, 0, sizeof(*ad));
+    ad->version = APPLE80211_VERSION;
+    ad->authtype_lower = fAuthLower;
+    ad->authtype_upper = fAuthUpper;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getCHANNEL(apple80211_channel_data *cd) {
+    if (!cd)
+        return kIOReturnBadArgument;
+    memset(cd, 0, sizeof(*cd));
+    cd->version = APPLE80211_VERSION;
+    cd->channel.version = APPLE80211_VERSION;
+    cd->channel.channel = instance ? instance->fNativeChannel : 0;
+    cd->channel.flags = APPLE80211_C_FLAG_2GHZ | APPLE80211_C_FLAG_20MHZ |
+                        APPLE80211_C_FLAG_ACTIVE;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getBSSID(apple80211_bssid_data *bd) {
+    if (!bd)
+        return kIOReturnBadArgument;
+    memset(bd, 0, sizeof(*bd));
+    bd->version = APPLE80211_VERSION;
+    if (instance)
+        memcpy(bd->bssid.octet, instance->fNativeBssid, 6);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getSTATE(apple80211_state_data *sd) {
+    if (!sd)
+        return kIOReturnBadArgument;
+    sd->version = APPLE80211_VERSION;
+    sd->state = (instance && instance->fNativeAssociated)
+                    ? APPLE80211_S_RUN : APPLE80211_S_INIT;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getPHY_MODE(apple80211_phymode_data *pd) {
+    if (!pd)
+        return kIOReturnBadArgument;
+    memset(pd, 0, sizeof(*pd));
+    pd->version = APPLE80211_VERSION;
+    pd->phy_mode = APPLE80211_MODE_11B | APPLE80211_MODE_11G |
+                   APPLE80211_MODE_11N;
+    pd->active_phy_mode = APPLE80211_MODE_11N;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getOP_MODE(apple80211_opmode_data *od) {
+    if (!od)
+        return kIOReturnBadArgument;
+    od->version = APPLE80211_VERSION;
+    od->op_mode = APPLE80211_AP_MODE_INFRA;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getRSSI(apple80211_rssi_data *rd) {
+    if (!rd)
+        return kIOReturnBadArgument;
+    memset(rd, 0, sizeof(*rd));
+    rd->version = APPLE80211_VERSION;
+    rd->num_radios = 1;
+    rd->rssi_unit = APPLE80211_UNIT_DBM;
+    rd->rssi[0] = instance ? instance->fNativeRssi : -95;
+    rd->aggregate_rssi = rd->rssi[0];
+    rd->rssi_ext[0] = rd->rssi[0];
+    rd->aggregate_rssi_ext = rd->rssi[0];
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getNOISE(apple80211_noise_data *nd) {
+    if (!nd)
+        return kIOReturnBadArgument;
+    memset(nd, 0, sizeof(*nd));
+    nd->version = APPLE80211_VERSION;
+    nd->num_radios = 1;
+    nd->noise[0] = -95;
+    nd->aggregate_noise = -95;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getTXPOWER(apple80211_txpower_data *td) {
+    if (!td)
+        return kIOReturnBadArgument;
+    memset(td, 0, sizeof(*td));
+    td->version = APPLE80211_VERSION;
+    td->txpower_unit = APPLE80211_UNIT_DBM;
+    td->txpower = 20;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getPOWERSAVE(
+        apple80211_powersave_data *pd) {
+    if (!pd)
+        return kIOReturnBadArgument;
+    pd->version = APPLE80211_VERSION;
+    pd->powersave_level = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getRATE(apple80211_rate_data *rd) {
+    if (!rd)
+        return kIOReturnBadArgument;
+    memset(rd, 0, sizeof(*rd));
+    rd->version = APPLE80211_VERSION;
+    rd->num_radios = 1;
+    rd->rate[0] = 144;   /* 2x2 MCS15, 20 MHz, long GI: informational */
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getSUPPORTED_CHANNELS(
+        apple80211_sup_channel_data *sd) {
+    if (!sd)
+        return kIOReturnBadArgument;
+    memset(sd, 0, sizeof(*sd));
+    sd->version = APPLE80211_VERSION;
+    for (UInt32 ch = 1; ch <= 13 && ch <= APPLE80211_MAX_CHANNELS; ch++) {
+        sd->supported_channels[sd->num_channels].version = APPLE80211_VERSION;
+        sd->supported_channels[sd->num_channels].channel = ch;
+        sd->supported_channels[sd->num_channels].flags =
+            APPLE80211_C_FLAG_2GHZ | APPLE80211_C_FLAG_20MHZ |
+            APPLE80211_C_FLAG_ACTIVE;
+        sd->num_channels++;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getLOCALE(apple80211_locale_data *ld) {
+    if (!ld)
+        return kIOReturnBadArgument;
+    ld->version = APPLE80211_VERSION;
+    ld->locale = 0;   /* FCC */
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getDEAUTH(apple80211_deauth_data *dd) {
+    if (!dd)
+        return kIOReturnBadArgument;
+    memset(dd, 0, sizeof(*dd));
+    dd->version = APPLE80211_VERSION;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getRATE_SET(
+        apple80211_rate_set_data *rs) {
+    if (!rs)
+        return kIOReturnBadArgument;
+    memset(rs, 0, sizeof(*rs));
+    rs->version = APPLE80211_VERSION;
+    static const UInt32 mbps[] = { 1, 2, 5, 6, 9, 11, 12, 18, 24, 36, 48, 54,
+                                   65, 130, 144 };
+    for (UInt32 i = 0; i < sizeof(mbps)/sizeof(mbps[0]) &&
+                       rs->num_rates < APPLE80211_MAX_RATES; i++) {
+        rs->rates[rs->num_rates].version = APPLE80211_VERSION;
+        rs->rates[rs->num_rates].rate = mbps[i];
+        rs->rates[rs->num_rates].flags = 0;
+        rs->num_rates++;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getRSN_IE(apple80211_rsn_ie_data *rd) {
+    if (!rd)
+        return kIOReturnBadArgument;
+    memset(rd, 0, sizeof(*rd));
+    rd->version = APPLE80211_VERSION;
+    if (instance && instance->fAssocRsnLen > 0 &&
+        instance->fAssocRsnLen <= APPLE80211_MAX_RSN_IE_LEN) {
+        rd->len = instance->fAssocRsnLen;
+        memcpy(rd->ie, instance->fAssocRsnIe, instance->fAssocRsnLen);
+        return kIOReturnSuccess;
+    }
+    return kIOReturnNotFound;
+}
+
+IOReturn RTL8192EEAirportInterface::getAP_IE_LIST(apple80211_ap_ie_data *ap) {
+    if (!ap)
+        return kIOReturnBadArgument;
+    memset(ap, 0, sizeof(*ap));
+    ap->version = APPLE80211_VERSION;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getASSOCIATION_STATUS(
+        apple80211_assoc_status_data *as) {
+    if (!as)
+        return kIOReturnBadArgument;
+    as->version = APPLE80211_VERSION;
+    as->status = (instance && instance->fNativeAssociated) ? 0 :
+                 APPLE80211_RESULT_UNAVAILABLE;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getMCS(apple80211_mcs_data *md) {
+    if (!md)
+        return kIOReturnBadArgument;
+    md->version = APPLE80211_VERSION;
+    md->index = 15;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getMCS_INDEX_SET(
+        apple80211_mcs_index_set_data *ms) {
+    if (!ms)
+        return kIOReturnBadArgument;
+    memset(ms, 0, sizeof(*ms));
+    ms->version = APPLE80211_VERSION;
+    /* MCS 0-15 for each of two spatial streams. */
+    for (UInt32 i = 0; i < 16; i++)
+        ms->mcs_set_map[i / 8] |= (UInt8)(1U << (i % 8));
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getVHT_MCS_INDEX_SET(
+        apple80211_vht_mcs_index_set_data *v) {
+    if (!v)
+        return kIOReturnBadArgument;
+    memset(v, 0, sizeof(*v));
+    v->version = APPLE80211_VERSION;
+    return kIOReturnUnsupported;
+}
+
+IOReturn RTL8192EEAirportInterface::getMCS_VHT(apple80211_mcs_vht_data *m) {
+    if (!m)
+        return kIOReturnBadArgument;
+    memset(m, 0, sizeof(*m));
+    m->version = APPLE80211_VERSION;
+    return kIOReturnUnsupported;
+}
+
+IOReturn RTL8192EEAirportInterface::getNSS(apple80211_nss_data *n) {
+    if (!n)
+        return kIOReturnBadArgument;
+    n->version = APPLE80211_VERSION;
+    n->nss = 2;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getHW_ADDR(
+        apple80211_hw_mac_address *) {
+    /* Struct is opaque in the public headers; the BSD interface carries the
+       hardware address. Match the upstream reference's non-WCL behaviour. */
+    return kIOReturnUnsupported;
+}
+
+SInt32 RTL8192EEAirportInterface::setInterfaceEnable(bool enable) {
+    if (!instance)
+        return kIOReturnNotReady;
+    return instance->nativeSetInterfaceEnable(enable);
+}
+
+IOReturn RTL8192EEAirportInterface::getCOLOCATED_NETWORK_SCOPE_ID(
+        apple80211_colocated_network_scope_id *c) {
+    if (!c)
+        return kIOReturnBadArgument;
+    memset(c, 0, sizeof(*c));
+    c->version = APPLE80211_VERSION;
+    return kIOReturnSuccess;
+}
+
+/* One cached BSS per call; airportd walks the list until NotFound. */
+IOReturn RTL8192EEAirportInterface::getSCAN_RESULT(
+        apple80211_scan_result *sr) {
+    if (!sr || !instance)
+        return kIOReturnBadArgument;
+    RTL8192EEScan scan;
+    memset(&scan, 0, sizeof(scan));
+    if (!instance->copyScan(&scan))
+        return kIOReturnNotFound;
+    if (instance->fNativeScanIndex >= scan.count) {
+        instance->fNativeScanIndex = 0;
+        return kIOReturnNotFound;
+    }
+    RTL8192EEBss *b = &scan.bss[instance->fNativeScanIndex++];
+    memset(sr, 0, sizeof(*sr));
+    sr->version = APPLE80211_VERSION;
+    sr->asr_channel.version = APPLE80211_VERSION;
+    sr->asr_channel.channel = b->channel;
+    sr->asr_channel.flags = APPLE80211_C_FLAG_2GHZ |
+                            APPLE80211_C_FLAG_20MHZ |
+                            APPLE80211_C_FLAG_ACTIVE;
+    sr->asr_noise = -95;
+    sr->asr_rssi = -55;
+    sr->asr_snr = 40;
+    sr->asr_beacon_int = 100;
+    sr->asr_cap = APPLE80211_CAPINFO_ESS |
+                  APPLE80211_CAPINFO_PRIVACY;
+    memcpy(sr->asr_bssid, b->bssid, 6);
+    sr->asr_ssid_len = b->ssidLen;
+    memcpy(sr->asr_ssid, b->ssid, b->ssidLen > APPLE80211_MAX_SSID_LEN ?
+           APPLE80211_MAX_SSID_LEN : b->ssidLen);
+    sr->asr_age = b->count ? 10 : 1000;
+    sr->asr_nrates = 4;
+    sr->asr_rates[0] = 1;
+    sr->asr_rates[1] = 11;
+    sr->asr_rates[2] = 54;
+    sr->asr_rates[3] = 144;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getCURRENT_NETWORK(
+        apple80211_scan_result *sr) {
+    if (!sr || !instance)
+        return kIOReturnBadArgument;
+    if (!instance->fNativeAssociated)
+        return kIOReturnNotFound;
+    memset(sr, 0, sizeof(*sr));
+    sr->version = APPLE80211_VERSION;
+    sr->asr_channel.version = APPLE80211_VERSION;
+    sr->asr_channel.channel = instance->fNativeChannel;
+    sr->asr_channel.flags = APPLE80211_C_FLAG_2GHZ |
+                            APPLE80211_C_FLAG_20MHZ |
+                            APPLE80211_C_FLAG_ACTIVE;
+    sr->asr_noise = -95;
+    sr->asr_rssi = instance->fNativeRssi;
+    sr->asr_snr = 40;
+    sr->asr_beacon_int = 100;
+    sr->asr_cap = APPLE80211_CAPINFO_ESS |
+                  (instance->fNativeKeyInstalled ? APPLE80211_CAPINFO_PRIVACY : 0);
+    memcpy(sr->asr_bssid, instance->fNativeBssid, 6);
+    sr->asr_ssid_len = instance->fNativeSsidLen;
+    memcpy(sr->asr_ssid, instance->fNativeSsid, instance->fNativeSsidLen);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getLINK_CHANGED_EVENT_DATA(
+        apple80211_link_changed_event_data *le) {
+    if (!le)
+        return kIOReturnBadArgument;
+    memset(le, 0, sizeof(*le));
+    le->isLinkDown = !(instance && instance->fNativeLinkUp);
+    le->rssi = instance ? (UInt32)instance->fNativeRssi : 0;
+    le->snr = 40;
+    le->nf = 95;
+    le->voluntary = fVoluntaryDisconnect;
+    le->reason = 0;
+    return kIOReturnSuccess;
+}
+
+// --- setters ---------------------------------------------------------------
+
+IOReturn RTL8192EEAirportInterface::setAUTH_TYPE(apple80211_authtype_data *ad) {
+    if (!ad)
+        return kIOReturnBadArgument;
+    fAuthLower = ad->authtype_lower;
+    fAuthUpper = ad->authtype_upper;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setCIPHER_KEY(apple80211_key *key) {
+    if (!key || !instance)
+        return kIOReturnBadArgument;
+    bool pairwise = (key->key_flags & APPLE80211_KEY_FLAG_UNICAST) != 0;
+    bool group = (key->key_flags & APPLE80211_KEY_FLAG_MULTICAST) != 0;
+    if (!pairwise && !group)
+        pairwise = (key->key_index == 4);
+    return instance->nativeSetKey(key->key, key->key_len, key->key_index,
+                                  pairwise, key->key_rsc, key->key_rsc_len);
+}
+
+IOReturn RTL8192EEAirportInterface::setSCAN_REQ(apple80211_scan_data *sd) {
+    if (!instance)
+        return kIOReturnBadArgument;
+    if (instance->fNativeScanBusy)
+        return kIOReturnBusy;
+    instance->fNativeScanIndex = 0;
+    instance->fNativeScanBusy = true;
+    /* sweepChannels() blocks for the dwell time on each channel; run it off
+       the control path so airportd's ioctl does not time out. */
+    instance->retain();
+    if (!IOCreateThread((IOThreadFunc)RTL8192EE::nativeScanThread,
+                        instance)) {
+        instance->release();
+        instance->fNativeScanBusy = false;
+        return kIOReturnNoResources;
+    }
+    (void)sd;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setASSOCIATE(apple80211_assoc_data *ad) {
+    if (!ad || !instance)
+        return kIOReturnBadArgument;
+    if (instance->fNativeJoinBusy)
+        return kIOReturnBusy;
+
+    UInt8 ssid[32];
+    UInt8 ssidLen = (UInt8)(ad->ad_ssid_len > 32 ? 32 : ad->ad_ssid_len);
+    memcpy(ssid, ad->ad_ssid, ssidLen);
+
+    UInt8 bssid[6];
+    memcpy(bssid, ad->ad_bssid.octet, 6);
+
+    /* The RSN IE requested by the OS is what makes the AP treat us as a
+       WPA2 station. Keep it for the association request and for
+       getRSN_IE. */
+    if (ad->ad_rsn_ie_len > 0 &&
+        ad->ad_rsn_ie_len <= sizeof(instance->fAssocRsnIe)) {
+        instance->fAssocRsnLen = (UInt8)ad->ad_rsn_ie_len;
+        memcpy(instance->fAssocRsnIe, ad->ad_rsn_ie, ad->ad_rsn_ie_len);
+    }
+
+    instance->fNativeJoinBusy = true;
+    instance->fNativeAssociated = false;
+    instance->fNativeKeyInstalled = false;
+    instance->fNativeSsidLen = ssidLen;
+    memcpy(instance->fNativeSsid, ssid, ssidLen);
+    memcpy(instance->fNativeBssid, bssid, 6);
+    instance->fNativeChannel = 1;
+
+    instance->retain();
+    if (!IOCreateThread((IOThreadFunc)RTL8192EE::nativeJoinThread,
+                        instance)) {
+        instance->release();
+        instance->fNativeJoinBusy = false;
+        return kIOReturnNoResources;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setDISASSOCIATE(
+        apple80211_disassoc_data *dd) {
+    (void)dd;
+    if (!instance)
+        return kIOReturnBadArgument;
+    fVoluntaryDisconnect = true;
+    instance->fNativeAssociated = false;
+    instance->fNativeKeyInstalled = false;
+    instance->nativeLinkUp(false);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setDEAUTH(apple80211_deauth_data *dd) {
+    (void)dd;
+    if (!instance)
+        return kIOReturnBadArgument;
+    instance->fNativeAssociated = false;
+    instance->fNativeKeyInstalled = false;
+    instance->nativeLinkUp(false);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setRSN_IE(apple80211_rsn_ie_data *rd) {
+    if (!rd || !instance)
+        return kIOReturnBadArgument;
+    if (rd->len <= sizeof(instance->fAssocRsnIe)) {
+        instance->fAssocRsnLen = (UInt8)rd->len;
+        memcpy(instance->fAssocRsnIe, rd->ie, rd->len);
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setSCANCACHE_CLEAR(void *arg) {
+    (void)arg;
+    if (instance)
+        instance->fNativeScanIndex = 0;
+    return kIOReturnSuccess;
+}
+
+// ---------------------------------------------------------------------------
+// Controller: device/service methods.
+// ---------------------------------------------------------------------------
+
+bool RTL8192EE::isCommandProhibited(int command) {
+    (void)command;
+    return false;
+}
+
+SInt32 RTL8192EE::handleCardSpecific(IO80211SkywalkInterface *iface,
+                                     unsigned long cmd, void *data, bool set) {
+    (void)iface; (void)cmd; (void)data; (void)set;
+    return kIOReturnUnsupported;
+}
+
+SInt32 RTL8192EE::enableFeature(IO80211FeatureCode code, void *data) {
+    (void)code; (void)data;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::getDRIVER_VERSION(IO80211SkywalkInterface *iface,
+                                      apple80211_version_data *data) {
+    (void)iface;
+    if (!data)
+        return kIOReturnBadArgument;
+    memset(data, 0, sizeof(*data));
+    data->version = APPLE80211_VERSION;
+    const char *v = "RTL8192EE native 0.12.0";
+    data->string_len = (UInt16)strlen(v);
+    if (data->string_len >= APPLE80211_MAX_VERSION_LEN)
+        data->string_len = APPLE80211_MAX_VERSION_LEN - 1;
+    memcpy(data->string, v, data->string_len);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::getHARDWARE_VERSION(IO80211SkywalkInterface *iface,
+                                        apple80211_version_data *data) {
+    (void)iface;
+    if (!data)
+        return kIOReturnBadArgument;
+    memset(data, 0, sizeof(*data));
+    data->version = APPLE80211_VERSION;
+    const char *v = "RTL8192EE 802.11n 2x2";
+    data->string_len = (UInt16)strlen(v);
+    if (data->string_len >= APPLE80211_MAX_VERSION_LEN)
+        data->string_len = APPLE80211_MAX_VERSION_LEN - 1;
+    memcpy(data->string, v, data->string_len);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::getCARD_CAPABILITIES(IO80211SkywalkInterface *iface,
+                                         apple80211_capability_data *data) {
+    (void)iface;
+    if (!data)
+        return kIOReturnBadArgument;
+    memset(data, 0, sizeof(*data));
+    data->version = APPLE80211_VERSION;
+    /* Bit N of capabilities[] is capability N. */
+    data->capabilities[APPLE80211_CAP_AES_CCM / 8] |=
+        (UInt8)(1U << (APPLE80211_CAP_AES_CCM % 8));
+    data->capabilities[APPLE80211_CAP_WPA2 / 8] |=
+        (UInt8)(1U << (APPLE80211_CAP_WPA2 % 8));
+    data->capabilities[APPLE80211_CAP_WME / 8] |=
+        (UInt8)(1U << (APPLE80211_CAP_WME % 8));
+    data->capabilities[APPLE80211_CAP_SHORT_GI_20MHZ / 8] |=
+        (UInt8)(1U << (APPLE80211_CAP_SHORT_GI_20MHZ % 8));
+    data->capabilities[APPLE80211_CAP_TXPMGT / 8] |=
+        (UInt8)(1U << (APPLE80211_CAP_TXPMGT % 8));
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::getPOWER(IO80211SkywalkInterface *iface,
+                             apple80211_power_data *data) {
+    (void)iface;
+    if (!data)
+        return kIOReturnBadArgument;
+    memset(data, 0, sizeof(*data));
+    data->version = APPLE80211_VERSION;
+    data->num_radios = 1;
+    data->power_state[0] = fNativePower ? 1 : 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::setPOWER(IO80211SkywalkInterface *iface,
+                             apple80211_power_data *data) {
+    (void)iface;
+    if (!data || data->num_radios == 0)
+        return kIOReturnBadArgument;
+    fNativePower = data->power_state[0] != 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::getCOUNTRY_CODE(IO80211SkywalkInterface *iface,
+                                    apple80211_country_code_data *data) {
+    (void)iface;
+    if (!data)
+        return kIOReturnBadArgument;
+    memset(data, 0, sizeof(*data));
+    data->version = APPLE80211_VERSION;
+    data->cc[0] = 'U';
+    data->cc[1] = 'S';
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::setCOUNTRY_CODE(IO80211SkywalkInterface *iface,
+                                    apple80211_country_code_data *data) {
+    (void)iface; (void)data;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EE::setGET_DEBUG_INFO(IO80211SkywalkInterface *iface,
+                                      apple80211_debug_command *data) {
+    (void)iface; (void)data;
+    return kIOReturnSuccess;
+}
+
+IO80211SkywalkInterface *RTL8192EE::getPrimarySkywalkInterface() {
+    return fAirIf;
+}
+
+CCLogStream *RTL8192EE::getLogger() const {
+    return nullptr;
+}
+
+CommonFaultReporter *RTL8192EE::getFaultReporterFromDriver() {
+    return nullptr;
+}
+
+SInt32 RTL8192EE::nativeSetInterfaceEnable(bool enable) {
+    IOLog("RTL8192EEAirport: setInterfaceEnable(%d)\n", enable ? 1 : 0);
+    fNativePower = enable;
+    fEnabled = enable;
+    if (!enable) {
+        nativeLinkUp(false);
+        return kIOReturnSuccess;
+    }
+    if (fRegs && fFirmwareLoaded)
+        regWrite32(REG_RCR, RCR_ACCEPT_ALL);
+    if (IOOutputQueue *q = getOutputQueue())
+        q->start();
+    nativePostDriverAvailable(true);
+    return kIOReturnSuccess;
+}
+
+IONetworkInterface *RTL8192EE::createInterface() {
+    RTL8192EEAirportEthInterface *nif = new RTL8192EEAirportEthInterface;
+    if (!nif)
+        return nullptr;
+    if (!fAirIf || !nif->initWithSkywalk(this, fAirIf)) {
+        nif->release();
+        return nullptr;
+    }
+    return nif;
+}
+
+bool RTL8192EE::configureInterface(IONetworkInterface *netif) {
+    if (!IO80211Controller::configureInterface(netif))
+        return false;
+    if (fMacAddr.bytes[0] || fMacAddr.bytes[1] || fMacAddr.bytes[2])
+        netif->setProperty(kIOMACAddress, OSData::withBytes(fMacAddr.bytes, 6));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Controller: native attach/detach and request completion.
+// ---------------------------------------------------------------------------
+
+bool RTL8192EE::nativeAttachSkywalk() {
+    IOLog("RTL8192EEAirport: nativeAttachSkywalk\n");
+
+    fAirIf = new RTL8192EEAirportInterface;
+    if (!fAirIf)
+        return false;
+    if (!fAirIf->init(this)) {
+        IOLog("RTL8192EEAirport: interface init failed\n");
+        fAirIf->release();
+        fAirIf = nullptr;
+        return false;
+    }
+    fAirIf->setInterfaceRole(1);
+    fAirIf->setInterfaceId(1);
+
+    if (!fAirIf->attach(this)) {
+        IOLog("RTL8192EEAirport: skywalk attach failed\n");
+        return false;
+    }
+    if (!attachInterface(fAirIf, this)) {
+        IOLog("RTL8192EEAirport: IO80211 attachInterface failed\n");
+        return false;
+    }
+
+    /* Creates the BSD-facing IOEthernetInterface through createInterface(). */
+    if (!IONetworkController::attachInterface(&fNetIf, true)) {
+        IOLog("RTL8192EEAirport: BSD attachInterface failed\n");
+        return false;
+    }
+    fEthIf = OSDynamicCast(IOEthernetInterface, fNetIf);
+
+    IOSkywalkEthernetInterface::RegistrationInfo registInfo;
+    memset(&registInfo, 0, sizeof(registInfo));
+    if (!fAirIf->initRegistrationInfo(&registInfo, 1, sizeof(registInfo))) {
+        IOLog("RTL8192EEAirport: initRegistrationInfo failed\n");
+        return false;
+    }
+    if (!fAirIf->registerEthernetInterface(&registInfo, nullptr, 0,
+                                           nullptr, nullptr, 1)) {
+        IOLog("RTL8192EEAirport: registerEthernetInterface failed\n");
+        return false;
+    }
+
+    setProperty("built-in", kOSBooleanTrue);
+    setProperty("IONetworkRootType", "airport");
+    if (fEthIf)
+        fEthIf->registerService();
+    fAirIf->registerService();
+    return true;
+}
+
+void RTL8192EE::nativeDetachSkywalk() {
+    if (fAirIf) {
+        fAirIf->detach(this);
+        fAirIf->release();
+        fAirIf = nullptr;
+    }
+    if (fNetIf) {
+        IONetworkController::detachInterface(fNetIf, true);
+        fNetIf->release();
+        fNetIf = nullptr;
+    }
+    fEthIf = nullptr;
+}
+
+IOReturn RTL8192EE::nativeSetKey(const UInt8 *key, UInt32 keyLen,
+                                 UInt32 index, bool pairwise,
+                                 const UInt8 *rsc, UInt32 rscLen) {
+    if (!fRegs || !key || keyLen != 16)
+        return kIOReturnBadArgument;
+    (void)rsc; (void)rscLen;
+
+    if (pairwise) {
+        UInt8 mac[6];
+        memcpy(mac, fNativeBssid, 6);
+        fTxPn = 0;
+        camWriteEntry(CAM_PAIRWISE_KEY_POSITION, mac, key, keyLen,
+                      (UInt16)(CAM_VALID | (CAM_AES << 2)));
+        fKeysInstalled = true;
+        fNativeKeyInstalled = true;
+        IOLog("RTL8192EEAirport: PTK installed via IO80211\n");
+    } else {
+        UInt8 mac[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+        UInt8 idx = (UInt8)(index & 0x03);
+        for (UInt8 j = 0; j < 4; j++) {
+            if (j != idx)
+                camWriteEntry(j, mac, nullptr, 0, 0);
+        }
+        camWriteEntry(idx, mac, key, keyLen,
+                      (UInt16)(CAM_VALID | (CAM_AES << 2) | idx));
+        fGtkInstalled = true;
+        IOLog("RTL8192EEAirport: GTK installed via IO80211 (idx %u)\n", idx);
+    }
+    enableHwSecurity();
+    return kIOReturnSuccess;
+}
+
+void RTL8192EE::nativeScanDone(bool ok) {
+    fNativeScanBusy = false;
+    if (fAirIf) {
+        apple80211_scan_data msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.version = APPLE80211_VERSION;
+        fAirIf->setScanningState(0, false, &msg, ok ? 0 : 1);
+        fAirIf->postMessage(APPLE80211_M_SCAN_DONE, nullptr, 0, false);
+    }
+}
+
+void RTL8192EE::nativeAssocDone(bool ok) {
+    fNativeJoinBusy = false;
+    fNativeJoinOk = ok;
+    if (fAirIf) {
+        apple80211_assoc_result_data msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.version = APPLE80211_VERSION;
+        msg.result = ok ? 0 : APPLE80211_RESULT_UNAVAILABLE;
+        fAirIf->postMessage(APPLE80211_M_ASSOC_DONE, &msg, sizeof(msg),
+                            false);
+    }
+}
+
+void RTL8192EE::nativeLinkUp(bool up) {
+    fNativeLinkUp = up;
+    if (fAirIf)
+        fAirIf->setLinkState(up ? kIO80211NetworkLinkUp :
+                                  kIO80211NetworkLinkDown, 0, false, 0, 0);
+    if (fNetIf)
+        setLinkStatus(up ? kIONetworkLinkActive : kIONetworkLinkValid,
+                      nullptr, up ? 144000000ULL : 0);
+}
+
+bool RTL8192EE::nativeJoin(const UInt8 *ssid, UInt8 ssidLen,
+                           const UInt8 *bssid, UInt32 channel) {
+    if (!ssid || ssidLen == 0 || ssidLen > 32)
+        return false;
+    char name[33];
+    memset(name, 0, sizeof(name));
+    memcpy(name, ssid, ssidLen);
+
+    if (bssid && (bssid[0] | bssid[1] | bssid[2] |
+                  bssid[3] | bssid[4] | bssid[5]))
+        memcpy(fNativeBssid, bssid, 6);
+    if (channel)
+        fNativeChannel = channel;
+
+    UInt32 aid = 0;
+    /* Open auth/assoc; the OS supplicant runs RSNA afterwards and installs
+       the PTK/GTK through setCIPHER_KEY(). */
+    IOReturn ret = connectSsidInternal(name, ssidLen, nullptr, 0, &aid);
+    if (ret != kIOReturnSuccess) {
+        IOLog("RTL8192EEAirport: join '%s' failed 0x%x\n", name, ret);
+        return false;
+    }
+    fAssociated = true;
+    fNativeAssociated = true;
+    fAssocAid = (UInt16)aid;
+    memcpy(fAssocBssid, fNativeBssid, 6);
+    fNativeChannel = fConnectChannel ? fConnectChannel : fNativeChannel;
+    fDataMode = 3;
+    fWpa2Active = false;   /* no in-kext supplicant on this path */
+    fTxOff = false;
+    installPairwiseKey();   /* no-op until the OS installs the PTK */
+    nativeLinkUp(true);
+    return true;
+}
+
+void RTL8192EE::nativeScanThread(void *arg) {
+    RTL8192EE *dev = (RTL8192EE *)arg;
+    if (!dev)
+        return;
+    bool ok = dev->sweepChannels(120);
+    dev->nativeScanDone(ok);
+    dev->release();
+}
+
+void RTL8192EE::nativeJoinThread(void *arg) {
+    RTL8192EE *dev = (RTL8192EE *)arg;
+    if (!dev)
+        return;
+    bool ok = dev->nativeJoin(dev->fNativeSsid, dev->fNativeSsidLen,
+                              dev->fNativeBssid, dev->fNativeChannel);
+    dev->nativeAssocDone(ok);
+    dev->release();
+}
+
+// ---------------------------------------------------------------------------
+// macOS 26 WCL control plane.
+//
+// IO80211Family 1200.x no longer exposes getSSID/setASSOCIATE to third-party
+// drivers: airportd drives Wi-Fi through the setWCL_* / getWCL_* methods and
+// receives asynchronous events through IO80211Controller::postMessage().
+// The wire layouts below follow the native interface (AppleG965-style); they
+// are decoded by offset exactly like the reference does, because the structs
+// are only forward-declared in the public headers.
+//
+// This bridge maps WCL scan/join requests onto the driver's existing
+// scan/MLME/supplicant code. Personal (WPA2-PSK) joins receive the PMK from
+// airportd and run the validated in-kext 4-way handshake.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+inline uint32_t wclRead32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline uint16_t wclRead16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+struct WclBeaconMetadata {
+    uint32_t ieLength;
+    uint16_t channelSpec;
+    uint8_t  ssid[32];
+    uint8_t  ssidLength;
+    uint8_t  channel;
+    uint8_t  reserved0;
+    uint8_t  bssid[6];
+    uint8_t  reserved1;
+    int32_t  rssi;
+    int16_t  noise;
+    int16_t  snr;
+    uint16_t interval;
+    uint16_t capability;
+    uint32_t reserved2;
+    uint32_t flags;
+} __attribute__((packed));
+
+struct WclAssociationEvent {
+    uint16_t status;
+    uint16_t reason;
+    uint8_t  mlo;
+    uint8_t  bssid[6];
+    uint8_t  reserved;
+    uint32_t mloData[2];
+    int32_t  driverStatus;
+    int32_t  driverReason;
+} __attribute__((packed));
+
+struct WclConnectionPeer {
+    uint8_t  bssid[6];
+    uint16_t reserved;
+    int32_t  driverStatus;
+    int32_t  driverReason;
+} __attribute__((packed));
+
+struct WclConnectionEvent {
+    uint16_t status;
+    uint16_t reason;
+    WclConnectionPeer peers[10];
+} __attribute__((packed));
+
+struct WclFirstBeaconEvent {
+    uint16_t status;
+    uint16_t reason;
+    WclConnectionPeer peer;
+} __attribute__((packed));
+
+struct WclLinkStatusEvent {
+    uint8_t  bssid[6];
+    uint8_t  up;
+    uint8_t  inSleep;
+    uint32_t reason;
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct WclDeauthEvent {
+    int32_t  driverStatus;
+    int32_t  driverReason;
+    uint16_t reason;
+    uint8_t  bssid[6];
+    uint8_t  disassociation;
+    uint8_t  reserved[3];
+} __attribute__((packed));
+
+struct WclDriverAvailability {
+    uint32_t version;
+    uint32_t reserved0;
+    uint32_t available;
+    uint32_t reserved1;
+    uint32_t reason;
+    uint32_t subReason;
+    uint8_t  reserved2[0xf8 - 24];
+} __attribute__((packed));
+
+enum {
+    kWclMsgResetInterface   = 49,
+    kWclMsgDriverAvailable  = 55,
+    kWclMsgScanResult       = 201,
+    kWclMsgDeauth           = 203,
+    kWclMsgAssocComplete    = 211,
+    kWclMsgFirstBeacon      = 212,
+    kWclMsgConnectComplete  = 213,
+    kWclMsgJoinAbortComplete= 214,
+    kWclMsgLinkStatus       = 216,
+    kWclMsgScanDone         = 237,
+    kWclFlagSsidPresent     = 1U << 1,
+    kWclFlagRssiValid       = 1U << 14,
+};
+
+} // namespace
+
+static_assert(sizeof(WclBeaconMetadata) == 0x44, "WCL beacon metadata ABI");
+static_assert(offsetof(WclBeaconMetadata, bssid) == 0x29, "WCL bssid offset");
+static_assert(offsetof(WclBeaconMetadata, rssi) == 0x30, "WCL rssi offset");
+static_assert(offsetof(WclBeaconMetadata, flags) == 0x40, "WCL flags offset");
+static_assert(sizeof(WclAssociationEvent) == 0x1c, "WCL assoc event ABI");
+static_assert(sizeof(WclConnectionEvent) == 0xa4, "WCL connection event ABI");
+static_assert(sizeof(WclLinkStatusEvent) == 0x10, "WCL link status ABI");
+static_assert(sizeof(WclFirstBeaconEvent) == 0x14, "WCL first beacon ABI");
+static_assert(sizeof(WclDeauthEvent) == 0x14, "WCL deauth ABI");
+static_assert(sizeof(WclDriverAvailability) == 0xf8, "WCL driver availability ABI");
+
+bool RTL8192EE::setPmk(const UInt8 *pmk) {
+    if (!pmk)
+        return false;
+    memcpy(fPmk, pmk, sizeof(fPmk));
+    fPmkValid = true;
+    return true;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_SCAN_REQ(
+        apple80211ScanRequest *request) {
+    if (!instance)
+        return kIOReturnNotReady;
+    if (!request)
+        return kIOReturnBadArgument;
+    if (instance->fNativeScanBusy)
+        return kIOReturnBusy;
+
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(request);
+    uint32_t count    = wclRead32(p + 0x54);
+    uint32_t ssidLen  = wclRead32(p + 0x1c);
+    uint32_t type     = wclRead32(p + 0x40);
+    if (count > 400 || ssidLen > 32 || type < 1 || type > 4)
+        return kIOReturnBadArgument;
+
+    IOLog("RTL8192EEAirport: WCL scan type=%u ssidLen=%u channels=%u\n",
+          type, ssidLen, count);
+    instance->fNativeScanIndex = 0;
+    instance->fNativeScanBusy = true;
+    instance->retain();
+    if (!IOCreateThread((IOThreadFunc)RTL8192EE::nativeWclScanThread,
+                        instance)) {
+        instance->release();
+        instance->fNativeScanBusy = false;
+        return kIOReturnNoResources;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_SCAN_ABORT(void *) {
+    if (!instance)
+        return kIOReturnNotReady;
+    instance->fNativeScanBusy = false;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_ASSOCIATE(
+        apple80211AssocCandidates *request) {
+    if (!instance)
+        return kIOReturnNotReady;
+    if (!request)
+        return kIOReturnBadArgument;
+    if (instance->fNativeJoinBusy)
+        return kIOReturnBusy;
+
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(request);
+    uint32_t lowerAuth = wclRead32(p + 0x10);
+    uint32_t upperAuth = wclRead32(p + 0x14);
+    uint32_t ssidLen   = wclRead32(p + 0x1c);
+    uint32_t keyLen    = wclRead32(p + 0x44);
+    uint32_t keyCipher = wclRead32(p + 0x48);
+    uint16_t rsnLen    = wclRead16(p + 0xd4);
+    uint16_t chanSpec  = wclRead16(p + 0x228);
+
+    if (ssidLen == 0 || ssidLen > 32 || rsnLen > sizeof(instance->fNativeRsnIe))
+        return kIOReturnBadArgument;
+    if (lowerAuth != APPLE80211_AUTHTYPE_OPEN)
+        return kIOReturnUnsupported;
+
+    const uint32_t personal = (1U << 1) | (1U << 3) | (1U << 10);
+    const uint32_t enterprise = (1U << 0) | (1U << 2) | (1U << 11);
+
+    uint8_t ssid[32];
+    uint8_t bssid[6];
+    memcpy(ssid, p + 0x20, ssidLen);
+    memcpy(bssid, p + 0x21c, 6);
+
+    bool open = (upperAuth == 0 && keyLen == 0);
+    bool personalJoin = (upperAuth & personal) && keyLen == 32 &&
+                        (keyCipher == 6 || keyCipher == 7);
+    if (!open && !personalJoin) {
+        // WPA3-SAE, 802.1X/EAP and legacy WEP need handshake code that does
+        // not exist yet; report honestly instead of half-joining.
+        IOLog("RTL8192EEAirport: WCL join unsupported (auth 0x%x cipher %u len %u)\n",
+              upperAuth, keyCipher, keyLen);
+        return kIOReturnUnsupported;
+    }
+
+    instance->fNativeSsidLen = (UInt8)ssidLen;
+    memcpy(instance->fNativeSsid, ssid, ssidLen);
+    memcpy(instance->fNativeBssid, bssid, 6);
+    instance->fNativeChannel = chanSpec & 0xff;
+    if (instance->fNativeChannel == 0 || instance->fNativeChannel > 14)
+        instance->fNativeChannel = 1;
+    instance->fNativeAuthUpper = upperAuth;
+    instance->fNativeRsnLen = rsnLen;
+    if (rsnLen)
+        memcpy(instance->fNativeRsnIe, p + 0xd6, rsnLen);
+    if (personalJoin && !instance->setPmk(p + 0x50))
+        return kIOReturnBadArgument;
+
+    // Make sure the MLME can resolve this BSSID even when the join arrives
+    // before a scan (auto-join to a saved network).
+    instance->noteBss(bssid, ssid, (UInt8)ssidLen, instance->fNativeChannel,
+                      0x0411, rsnLen ? p + 0xd6 : nullptr, (UInt8)rsnLen);
+
+    IOLog("RTL8192EEAirport: WCL join '%s' bssid %02x:%02x:%02x:%02x:%02x:%02x ch %u auth 0x%x\n",
+          instance->fNativeSsid,
+          bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5],
+          instance->fNativeChannel, upperAuth);
+
+    instance->fNativeJoinBusy = true;
+    instance->fNativePmkJoin = personalJoin;
+    instance->fNativeAssociated = false;
+    instance->retain();
+    if (!IOCreateThread((IOThreadFunc)RTL8192EE::nativeWclJoinThread,
+                        instance)) {
+        instance->release();
+        instance->fNativeJoinBusy = false;
+        instance->fNativePmkJoin = false;
+        return kIOReturnNoResources;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_JOIN_ABORT(
+        apple80211_wcl_abort_join *) {
+    if (!instance)
+        return kIOReturnNotReady;
+    instance->fNativeJoinBusy = false;
+    instance->fNativePmkJoin = false;
+    if (instance->fAirIf)
+        instance->postMessage(instance->fAirIf, kWclMsgJoinAbortComplete,
+                              nullptr, 0, true);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_LEAVE_NETWORK(
+        apple80211_leave_network *) {
+    if (!instance)
+        return kIOReturnNotReady;
+    instance->fNativeAssociated = false;
+    instance->fNativeKeyInstalled = false;
+    instance->fNativeJoinBusy = false;
+    instance->fNativePmkJoin = false;
+    instance->nativeLinkUp(false);
+    if (instance->fAirIf) {
+        WclLinkStatusEvent link = {};
+        memcpy(link.bssid, instance->fNativeBssid, 6);
+        link.up = 0;
+        link.reason = 255;
+        instance->postMessage(instance->fAirIf, kWclMsgLinkStatus,
+                              &link, sizeof(link), true);
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_LINK_UP_DONE(void *) {
+    return kIOReturnSuccess;
+}
+
+void RTL8192EE::nativeWclScanThread(void *arg) {
+    RTL8192EE *dev = (RTL8192EE *)arg;
+    if (!dev)
+        return;
+    dev->sweepChannels(120);
+    dev->nativeWclScanComplete();
+    dev->release();
+}
+
+void RTL8192EE::nativeWclScanComplete() {
+    fNativeScanBusy = false;
+    if (!fAirIf)
+        return;
+
+    RTL8192EEScan scan;
+    memset(&scan, 0, sizeof(scan));
+    copyScan(&scan);
+    for (UInt32 i = 0; i < scan.count; i++) {
+        RTL8192EEBss *b = &scan.bss[i];
+        WclBeaconMetadata md;
+        memset(&md, 0, sizeof(md));
+        md.channelSpec = (uint16_t)((b->channel <= 14 ? 0x1000 : 0x5000) |
+                                    (b->channel & 0xff));
+        md.ssidLength = b->ssidLen;
+        memcpy(md.ssid, b->ssid, b->ssidLen);
+        md.channel = (uint8_t)b->channel;
+        memcpy(md.bssid, b->bssid, 6);
+        md.rssi = -55;
+        md.noise = -95;
+        md.snr = 40;
+        md.interval = 100;
+        md.capability = (i < 32) ? fBssCap[i] : 0x0411;
+        md.flags = kWclFlagSsidPresent | kWclFlagRssiValid;
+        postMessage(fAirIf, kWclMsgScanResult, &md, sizeof(md), true);
+    }
+    int32_t status = 0;
+    postMessage(fAirIf, kWclMsgScanDone, &status, sizeof(status), true);
+    IOLog("RTL8192EEAirport: WCL scan done (%u BSS)\n", scan.count);
+}
+
+void RTL8192EE::nativeWclJoinThread(void *arg) {
+    RTL8192EE *dev = (RTL8192EE *)arg;
+    if (!dev)
+        return;
+    UInt32 aid = 0;
+    static char noPassphrase = '\0';
+    IOReturn ret = dev->connectSsidInternal((const char *)dev->fNativeSsid,
+                                            dev->fNativeSsidLen,
+                                            &noPassphrase, 0, &aid);
+    dev->fNativePmkJoin = false;
+    dev->nativeWclJoinComplete(ret == kIOReturnSuccess, 0);
+    dev->release();
+}
+
+IOReturn RTL8192EE::nativeWclJoin(const UInt8 *ssid, UInt8 ssidLen,
+                                  const UInt8 *bssid, UInt32 channel,
+                                  const UInt8 *rsnIe, UInt32 rsnLen) {
+    (void)ssid; (void)ssidLen; (void)bssid; (void)channel;
+    (void)rsnIe; (void)rsnLen;
+    return kIOReturnUnsupported;
+}
+
+void RTL8192EE::nativeWclJoinComplete(bool ok, UInt16 reason) {
+    fNativeJoinBusy = false;
+    if (!fAirIf)
+        return;
+    if (ok) {
+        fNativeAssociated = true;
+        fNativeKeyInstalled = fWpa2Active;
+
+        WclAssociationEvent assoc;
+        memset(&assoc, 0, sizeof(assoc));
+        memcpy(assoc.bssid, fNativeBssid, 6);
+        postMessage(fAirIf, kWclMsgAssocComplete, &assoc, sizeof(assoc), true);
+
+        WclLinkStatusEvent link;
+        memset(&link, 0, sizeof(link));
+        memcpy(link.bssid, fNativeBssid, 6);
+        link.up = 1;
+        link.reason = 255;
+        postMessage(fAirIf, kWclMsgLinkStatus, &link, sizeof(link), true);
+
+        WclFirstBeaconEvent beacon;
+        memset(&beacon, 0, sizeof(beacon));
+        memcpy(beacon.peer.bssid, fNativeBssid, 6);
+        postMessage(fAirIf, kWclMsgFirstBeacon, &beacon, sizeof(beacon), true);
+
+        WclConnectionEvent conn;
+        memset(&conn, 0, sizeof(conn));
+        memcpy(conn.peers[0].bssid, fNativeBssid, 6);
+        postMessage(fAirIf, kWclMsgConnectComplete, &conn, sizeof(conn), true);
+        IOLog("RTL8192EEAirport: WCL join complete\n");
+    } else {
+        WclConnectionEvent conn;
+        memset(&conn, 0, sizeof(conn));
+        conn.status = reason ? reason : 1;
+        conn.reason = reason;
+        memcpy(conn.peers[0].bssid, fNativeBssid, 6);
+        conn.peers[0].driverStatus = kIOReturnError;
+        postMessage(fAirIf, kWclMsgConnectComplete, &conn, sizeof(conn), true);
+        IOLog("RTL8192EEAirport: WCL join failed (state %u)\n", fWpaState);
+    }
+}
+
+void RTL8192EE::nativePostDriverAvailable(bool ready) {
+    if (!fAirIf)
+        return;
+    uint32_t reset = ready ? 1 : 0;
+    postMessage(fAirIf, kWclMsgResetInterface, &reset, sizeof(reset), true);
+
+    WclDriverAvailability avail;
+    memset(&avail, 0, sizeof(avail));
+    avail.version = 3;
+    avail.available = ready ? 1 : 0;
+    avail.reason = ready ? 0xe0821803 : 0xe0821804;
+    postMessage(fAirIf, kWclMsgDriverAvailable, &avail, sizeof(avail), true);
+    IOLog("RTL8192EEAirport: WCL driver available=%d\n", ready ? 1 : 0);
+}

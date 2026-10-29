@@ -8,6 +8,13 @@
 
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
+#ifdef RTL8192EE_NATIVE
+#include "native/RTL8192EEAirportPrefix.h"
+#define RTL8192EE_BASE IO80211Controller
+class RTL8192EEAirportInterface;
+#else
+#define RTL8192EE_BASE IOEthernetController
+#endif
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -119,7 +126,7 @@ struct RTL8192EEDebug {
     UInt32 rokStalls;      // ROK interrupts that drained zero frames
 };
 
-class RTL8192EE : public IOEthernetController {
+class RTL8192EE : public RTL8192EE_BASE {
     OSDeclareDefaultStructors(RTL8192EE);
 
 private:
@@ -451,6 +458,88 @@ private:
     // Net interface
     bool                  publishOurMediumDictionary();
     bool                  attachNetInterface();
+
+#ifdef RTL8192EE_NATIVE
+public:
+    // --- IO80211Controller native path (macOS 26 / Tahoe) --------------
+    virtual bool     isCommandProhibited(int command) APPLE_KEXT_OVERRIDE;
+    virtual SInt32   handleCardSpecific(IO80211SkywalkInterface *iface,
+                                        unsigned long cmd, void *data,
+                                        bool set) APPLE_KEXT_OVERRIDE;
+    virtual SInt32   enableFeature(IO80211FeatureCode code,
+                                   void *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn getDRIVER_VERSION(IO80211SkywalkInterface *iface,
+                                       apple80211_version_data *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn getHARDWARE_VERSION(IO80211SkywalkInterface *iface,
+                                         apple80211_version_data *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn getCARD_CAPABILITIES(IO80211SkywalkInterface *iface,
+                                          apple80211_capability_data *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn getPOWER(IO80211SkywalkInterface *iface,
+                              apple80211_power_data *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setPOWER(IO80211SkywalkInterface *iface,
+                              apple80211_power_data *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn getCOUNTRY_CODE(IO80211SkywalkInterface *iface,
+                                     apple80211_country_code_data *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setCOUNTRY_CODE(IO80211SkywalkInterface *iface,
+                                     apple80211_country_code_data *data) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *iface,
+                                       apple80211_debug_command *data) APPLE_KEXT_OVERRIDE;
+    virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
+    virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
+    virtual IONetworkInterface *createInterface() APPLE_KEXT_OVERRIDE;
+    virtual bool     configureInterface(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
+    virtual IO80211SkywalkInterface *getPrimarySkywalkInterface() APPLE_KEXT_OVERRIDE;
+
+    // Native request helpers (RTL8192EEAirport.cpp).
+    bool             nativeAttachSkywalk();
+    void             nativeDetachSkywalk();
+    IOReturn         nativeSetKey(const UInt8 *key, UInt32 keyLen, UInt32 index,
+                                  bool pairwise, const UInt8 *rsc, UInt32 rscLen);
+    void             nativeScanDone(bool ok);
+    void             nativeAssocDone(bool ok);
+    bool             nativeJoin(const UInt8 *ssid, UInt8 ssidLen,
+                                const UInt8 *bssid, UInt32 channel);
+    void             nativeLinkUp(bool up);
+    SInt32           nativeSetInterfaceEnable(bool enable);
+    bool             setPmk(const UInt8 *pmk);
+    IOReturn         nativeWclJoin(const UInt8 *ssid, UInt8 ssidLen,
+                                   const UInt8 *bssid, UInt32 channel,
+                                   const UInt8 *rsnIe, UInt32 rsnLen);
+    void             nativeWclScanComplete();
+    void             nativeWclJoinComplete(bool ok, UInt16 reason);
+    void             nativePostDriverAvailable(bool ready);
+    static void      nativeWclScanThread(void *arg);
+    static void      nativeWclJoinThread(void *arg);
+    static void      nativeScanThread(void *arg);
+    static void      nativeJoinThread(void *arg);
+
+    RTL8192EEAirportInterface *fAirIf;
+    IOEthernetInterface       *fEthIf;
+    bool                       fNativePower;
+
+    // Native station state (no in-kext supplicant: macOS owns 802.11i).
+    UInt8                      fNativeSsid[33];
+    UInt8                      fNativeSsidLen;
+    UInt8                      fNativeBssid[6];
+    UInt32                     fNativeChannel;
+    SInt32                     fNativeRssi;
+    bool                       fNativeAssociated;
+    bool                       fNativeLinkUp;
+    UInt32                     fNativeScanIndex;
+    volatile bool              fNativeScanBusy;
+    volatile bool              fNativeJoinBusy;
+    bool                       fNativeJoinOk;
+    bool                       fNativeKeyInstalled;
+
+    // macOS 26 WCL control path.
+    UInt8                      fNativePmk[32];
+    UInt8                      fNativeRsnIe[257];
+    UInt32                     fNativeRsnLen;
+    UInt32                     fNativeAuthUpper;
+    bool                       fNativePmkJoin;
+
+    friend class RTL8192EEAirportInterface;
+#endif
 
     friend class RTL8192EEUserClient;
 };
