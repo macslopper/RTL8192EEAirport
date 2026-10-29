@@ -63,6 +63,7 @@ IOReturn RTL8192EEUserClient::externalMethod(uint32_t selector,
         case kRTL8192EULabArp:      return labArp(arguments);
         case kRTL8192EULabDhcp:     return labDhcp(arguments);
         case kRTL8192EULabProbe:    return labProbe(arguments);
+        case kRTL8192EEUCConnectWpa2: return connectSsidWpa2(arguments);
         default:                    return kIOReturnUnsupported;
     }
 }
@@ -126,6 +127,35 @@ IOReturn RTL8192EEUserClient::connectSsid(IOExternalMethodArguments *args) {
         return kIOReturnBadArgument;
     UInt32 aid = 0;
     IOReturn kr = fProvider->connectSsid((const char *)(in + 1), len, &aid);
+    if (args->scalarOutput && args->scalarOutputCount >= 2) {
+        args->scalarOutput[0] = (kr == kIOReturnSuccess) ? 1 : 0;
+        args->scalarOutput[1] = aid;
+    }
+    return kr;
+}
+
+IOReturn RTL8192EEUserClient::connectSsidWpa2(IOExternalMethodArguments *args) {
+    // Input: { UInt8 ssidLen; char ssid[ssidLen];
+    //          UInt8 passLen; char passphrase[passLen] }.
+    // The passphrase is never logged. Scalar outputs: [0] = success,
+    // [1] = AID. Blocks through association and the EAPOL 4-way (<= ~6 s).
+    if (!args || !args->structureInput || args->structureInputSize < 2)
+        return kIOReturnBadArgument;
+    const UInt8 *in = (const UInt8 *)args->structureInput;
+    UInt32 size = args->structureInputSize;
+    UInt8 ssidLen = in[0];
+    if (ssidLen == 0 || ssidLen > 32 || 1 + (UInt32)ssidLen + 1 > size)
+        return kIOReturnBadArgument;
+    UInt32 passPos = 1 + (UInt32)ssidLen;
+    UInt8 passLen = in[passPos];
+    if (passLen < 8 || passLen > 64 ||
+        passPos + 1 + (UInt32)passLen > size)
+        return kIOReturnBadArgument;
+
+    UInt32 aid = 0;
+    IOReturn kr = fProvider->connectSsidWpa2(
+        (const char *)(in + 1), ssidLen,
+        (const char *)(in + passPos + 1), passLen, &aid);
     if (args->scalarOutput && args->scalarOutputCount >= 2) {
         args->scalarOutput[0] = (kr == kIOReturnSuccess) ? 1 : 0;
         args->scalarOutput[1] = aid;
@@ -198,8 +228,9 @@ IOReturn RTL8192EEUserClient::setData(IOExternalMethodArguments *args) {
 }
 
 IOReturn RTL8192EEUserClient::labArp(IOExternalMethodArguments *args) {
-    // [0]=target IPv4 (host order), [1]=source IPv4 (optional). Sends one
-    // broadcast ARP request via the MGNT ring; no BSD link is brought up.
+    // [0]=target IPv4 (host order), [1]=source IPv4, [2]=qsel,
+    // [3]=protected, [4]=unicast, [5]=QoS, [6]=ring (0=MGNT, 1=BE). Sends
+    // one ARP request; no BSD link is brought up.
     if (!args || args->scalarInputCount < 1)
         return kIOReturnBadArgument;
     UInt32 tpa = (UInt32)args->scalarInput[0];
@@ -207,7 +238,15 @@ IOReturn RTL8192EEUserClient::labArp(IOExternalMethodArguments *args) {
                                               : 0;
     UInt32 qsel = (args->scalarInputCount > 2) ? (UInt32)args->scalarInput[2]
                                                : 0x12;
-    return fProvider->labSendArp(tpa, spa, qsel);
+    UInt32 protect = (args->scalarInputCount > 3) ? (UInt32)args->scalarInput[3]
+                                                   : 0;
+    UInt32 unicast = (args->scalarInputCount > 4) ? (UInt32)args->scalarInput[4]
+                                                   : 0;
+    UInt32 qos = (args->scalarInputCount > 5) ? (UInt32)args->scalarInput[5]
+                                              : 0;
+    UInt32 ring = (args->scalarInputCount > 6) ? (UInt32)args->scalarInput[6]
+                                               : 0;
+    return fProvider->labSendArp(tpa, spa, qsel, protect, unicast, qos, ring);
 }
 
 IOReturn RTL8192EEUserClient::labDhcp(IOExternalMethodArguments *args) {

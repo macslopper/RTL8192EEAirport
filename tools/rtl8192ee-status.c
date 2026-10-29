@@ -1,17 +1,25 @@
 // rtl8192ee-status: query the driver's UserClient control channel.
 // Usage: ./rtl8192ee-status [status|reinit|sweep|probe|scan|connect SSID|
-//                            conninfo|setdata N|labprobe [0-3]]
+//                            connect-wpa2 SSID PASSPHRASE|conninfo|setdata N|
+//                            labarp TARGET [SOURCE [QSEL [PROTECT [UNICAST
+//                                   [QOS [RING]]]]]]|
+//                            labprobe [0-3]]
 // Default prints firmware/link state + interrupt, RX and register snapshot.
 // "reinit" power-cycles the MAC/FW and restores the descriptor rings (recovers
 // a 0xEA unclocked MAC); "sweep" probes channels 1..13; "probe" transmits one
 // broadcast probe request; "scan" prints the cached BSS list (BSSID, SSID,
 // sightings); "connect SSID" associates to an open network in the scan cache;
+// "connect-wpa2 SSID [PASSPHRASE]" associates with WPA2-PSK/CCMP and runs the
+// 4-way handshake in the kext. Omit PASSPHRASE (or use "-") to read it from
+// the terminal without echo, keeping it out of shell history/argv. The
+// passphrase is sent through the UserClient and never printed.
 // "setdata 2" raises the BSD link and data path, "setdata 0" drops it.
 #include <IOKit/IOKitLib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 struct RTL8192EEStatus {
     uint32_t fwLoaded;
@@ -30,6 +38,11 @@ struct RTL8192EEStatus {
     uint32_t rxData;
     uint32_t dataMode;
     uint32_t dataTxThrottled;
+    uint32_t wpaState;
+    uint32_t wpaStatus;
+    uint32_t eapolRx;
+    uint32_t eapolTx;
+    uint32_t keysInstalled;
 };
 
 struct RTL8192EEDebug {
@@ -79,6 +92,9 @@ struct RTL8192EEConnect {
     uint32_t aid;
     uint32_t notForUs;
     uint32_t channel;
+    uint32_t wpaState;
+    uint32_t wpaStatus;
+    uint32_t keysInstalled;
 };
 
 int main(int argc, char **argv) {
@@ -130,6 +146,73 @@ int main(int argc, char **argv) {
                                  out, &outCount, NULL, NULL);
         printf("connect returned 0x%x (ok=%llu aid=%llu)\n", kr,
                (unsigned long long)out[0], (unsigned long long)out[1]);
+        IOServiceClose(conn);
+        return (kr == KERN_SUCCESS && out[0]) ? 0 : 1;
+    }
+    if (argc > 1 && strcmp(argv[1], "connect-wpa2") == 0) {
+        if (argc < 3) {
+            printf("usage: %s connect-wpa2 SSID [PASSPHRASE|-]\n", argv[0]);
+            IOServiceClose(conn);
+            return 1;
+        }
+        const char *pass = (argc >= 4 && strcmp(argv[3], "-") != 0)
+                               ? argv[3] : NULL;
+        char passbuf[128];
+        char *prompted = NULL;
+        bzero(passbuf, sizeof(passbuf));
+        if (!pass) {
+            if (!isatty(STDIN_FILENO)) {
+                // "-" with a pipe: read one line from stdin. This is how a
+                // GUI helper can hand over the secret without argv/history.
+                if (!fgets(passbuf, sizeof(passbuf), stdin)) {
+                    printf("connect-wpa2: no passphrase on stdin\n");
+                    IOServiceClose(conn);
+                    return 1;
+                }
+                size_t n = strlen(passbuf);
+                while (n > 0 && (passbuf[n - 1] == '\n' ||
+                                 passbuf[n - 1] == '\r'))
+                    passbuf[--n] = 0;
+                prompted = passbuf;
+            } else {
+                prompted = getpass("WPA2 passphrase: ");
+            }
+            if (!prompted || !prompted[0]) {
+                printf("connect-wpa2: no passphrase entered\n");
+                bzero(passbuf, sizeof(passbuf));
+                IOServiceClose(conn);
+                return 1;
+            }
+            pass = prompted;
+        }
+        size_t ssidLen = strlen(argv[2]);
+        size_t passLen = strlen(pass);
+        if (ssidLen == 0 || ssidLen > 32 || passLen < 8 || passLen > 64) {
+            printf("connect-wpa2: SSID must be 1..32 chars, passphrase 8..63 chars (or 64 hex PSK)\n");
+            if (prompted)
+                memset(prompted, 0, strlen(prompted));
+            bzero(passbuf, sizeof(passbuf));
+            IOServiceClose(conn);
+            return 1;
+        }
+        uint8_t in[1 + 32 + 1 + 64];
+        size_t pos = 0;
+        in[pos++] = (uint8_t)ssidLen;
+        memcpy(in + pos, argv[2], ssidLen);
+        pos += ssidLen;
+        in[pos++] = (uint8_t)passLen;
+        memcpy(in + pos, pass, passLen);
+        pos += passLen;
+        uint64_t out[2] = {0, 0};
+        uint32_t outCount = 2;
+        kr = IOConnectCallMethod(conn, 16, NULL, 0, in, pos,
+                                 out, &outCount, NULL, NULL);
+        printf("connect-wpa2 returned 0x%x (ok=%llu aid=%llu)\n", kr,
+               (unsigned long long)out[0], (unsigned long long)out[1]);
+        memset(in, 0, sizeof(in));
+        if (prompted)
+            memset(prompted, 0, strlen(prompted));
+        bzero(passbuf, sizeof(passbuf));
         IOServiceClose(conn);
         return (kr == KERN_SUCCESS && out[0]) ? 0 : 1;
     }
@@ -239,7 +322,8 @@ int main(int argc, char **argv) {
         unsigned a = 0, b = 0, c = 0, d = 0;
         if (sscanf(argv[2], "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
             a > 255 || b > 255 || c > 255 || d > 255) {
-            printf("usage: %s labarp TARGET_IP [SOURCE_IP [QSEL]]\n", argv[0]);
+            printf("usage: %s labarp TARGET_IP [SOURCE_IP [QSEL "
+                   "[PROTECT [UNICAST [QOS [RING]]]]]]\n", argv[0]);
             IOServiceClose(conn);
             return 1;
         }
@@ -250,18 +334,26 @@ int main(int argc, char **argv) {
             if (sscanf(argv[3], "%u.%u.%u.%u", &e, &f, &g, &h) == 4)
                 spa = (e << 24) | (f << 16) | (g << 8) | h;
         }
-        uint64_t in[3] = {tpa, spa, 0x12};
-        int nin = 2;
-        if (argc > 4) {
+        uint64_t in[7] = {tpa, spa, 0x12, 0, 0, 0, 0};
+        if (argc > 4)
             in[2] = strtoull(argv[4], NULL, 0);
-            nin = 3;
-        }
-        kr = IOConnectCallScalarMethod(conn, 13, in, nin, NULL, NULL);
+        if (argc > 5)
+            in[3] = strtoull(argv[5], NULL, 0);
+        if (argc > 6)
+            in[4] = strtoull(argv[6], NULL, 0);
+        if (argc > 7)
+            in[5] = strtoull(argv[7], NULL, 0);
+        if (argc > 8)
+            in[6] = strtoull(argv[8], NULL, 0);
+        kr = IOConnectCallScalarMethod(conn, 13, in, 7, NULL, NULL);
         IOServiceClose(conn);
-        printf("labarp %s from %u.%u.%u.%u qsel=0x%llx returned 0x%x\n", argv[2],
+        printf("labarp %s from %u.%u.%u.%u qsel=0x%llx prot=%llu "
+               "ucast=%llu qos=%llu ring=%llu returned 0x%x\n", argv[2],
                (spa >> 24) & 0xFF, (spa >> 16) & 0xFF,
                (spa >> 8) & 0xFF, spa & 0xFF,
-               (unsigned long long)in[2], kr);
+               (unsigned long long)in[2], (unsigned long long)in[3],
+               (unsigned long long)in[4], (unsigned long long)in[5],
+               (unsigned long long)in[6], kr);
         return kr == KERN_SUCCESS ? 0 : 1;
     }
     if (argc > 1 && strcmp(argv[1], "labdhcp") == 0) {
@@ -316,6 +408,8 @@ int main(int argc, char **argv) {
         printf("authDone=%u authStatus=%u assocDone=%u assocStatus=%u aid=%u notForUs=%u ch=%u\n",
                c.authDone, c.authStatus, c.assocDone,
                c.assocStatus, c.aid, c.notForUs, c.channel);
+        printf("wpaState=%u wpaStatus=0x%x keysInstalled=%u\n",
+               c.wpaState, c.wpaStatus, c.keysInstalled);
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "scan") == 0) {
@@ -351,6 +445,9 @@ int main(int argc, char **argv) {
     printf("connected=%u txData=%u rxData=%u dataMode=%u txThrottled=%u\n",
            st.connected, st.txDataOk, st.rxData, st.dataMode,
            st.dataTxThrottled);
+    printf("wpaState=%u wpaStatus=0x%x eapolRx=%u eapolTx=%u keysInstalled=%u\n",
+           st.wpaState, st.wpaStatus, st.eapolRx, st.eapolTx,
+           st.keysInstalled);
     printf("mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     printf("rcr=0x%08x hisr=0x%08x himr=0x%08x rfmod=0x%08x\n",

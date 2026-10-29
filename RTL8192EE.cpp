@@ -32,6 +32,7 @@ static UInt32 gHexOthers = 0;
 static UInt32 gForensic = 0;
 static UInt32 gNotForUs = 0;
 static UInt32 gRxDeliver = 0;
+static UInt32 gWpaRxTrace = 0;
 
 // ---------------------------------------------------------------------------
 // IOService
@@ -86,7 +87,9 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fTxDataPktPhys  = 0;
     fTxDataWp       = 0;
     fTxDataSeq      = 0;
+    fTxPn           = 0;
     fTxDataOk       = 0;
+    fTxBeDone       = 0;
     fRxData         = 0;
     fDataMode       = 0;    // assoc only until RX/TX are proven separately
     fTxOff          = false;
@@ -97,6 +100,7 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fTxMgmtSubmitted = 0;
     fDataTxThrottled = 0;
     fDataTxInFlight = false;
+    fDataBeInFlight = false;
     fAssociated     = false;
     fAssocAid       = 0;
     fAuthDone       = false;
@@ -133,7 +137,11 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fBeacons        = 0;
     fBssCount       = 0;
     bzero(&fBssCache, sizeof(fBssCache));
+    bzero(fBssCap, sizeof(fBssCap));
+    bzero(fBssRsnLen, sizeof(fBssRsnLen));
+    bzero(fBssRsnIe, sizeof(fBssRsnIe));
     bzero(&fConnectBssid, sizeof(fConnectBssid));
+    clearWpaState();
     fConnectCandidates = 0;
     fConnectSightings  = 0;
     fConnectTxKr       = 0;
@@ -174,7 +182,7 @@ bool RTL8192EE::start(IOService *provider) {
     }
     fPciDevice->retain();
 
-    IOLog("RTL8192EE v0.10.18: attaching to PCI %04x:%04x\n",
+    IOLog("RTL8192EE v0.11.0: attaching to PCI %04x:%04x\n",
           fPciDevice->configRead16(kIOPCIConfigVendorID),
           fPciDevice->configRead16(kIOPCIConfigDeviceID));
 
@@ -198,7 +206,7 @@ bool RTL8192EE::start(IOService *provider) {
     }
 
     registerService();
-    IOLog("RTL8192EE: started v0.10.18. Tables applied, radio tuned, passive listen on enable. "
+    IOLog("RTL8192EE: started v0.11.0. Tables applied, radio tuned, passive listen on enable. "
           "Link stays DOWN until setdata.\n");
     return true;
 
@@ -578,6 +586,12 @@ IOReturn RTL8192EE::reinitHardware() {
         return kIOReturnNotReady;
     IOLog("RTL8192EE: manual re-init requested\n");
     bool ok = hwBringUp();
+    if (ok) {
+        fAssociated = false;
+        clearKeys();
+        clearWpaState();
+        setLinkStatus(kIONetworkLinkValid, nullptr, 0);
+    }
     // enable() is not called again on a live interface, so reopen the RX
     // filter here to resume passive listening.
     if (ok && fEnabled) {
@@ -1447,6 +1461,7 @@ bool RTL8192EE::allocTxDataRings() {
     bzero(fTxDataPktVA, (UInt32)entries * RTL8192EE_DATA_PKT_CHUNK);
     fTxDataWp = 0;
     fTxDataSeq = 0;
+    fTxPn = 0;
     IOLog("RTL8192EE: DATA TX rings desc=0x%llx bd=0x%llx pkt=0x%llx (%u x %u B)\n",
           fTxDataDescPhys, fTxDataBdPhys, fTxDataPktPhys,
           entries, RTL8192EE_DATA_PKT_CHUNK);
@@ -1559,6 +1574,13 @@ IOReturn RTL8192EE::txDataFrame(const UInt8 *frame, UInt32 len) {
         IOLog("RTL8192EE: DATA TX blocked (txoff=1, RX-only soak)\n");
         return kIOReturnNotReady;
     }
+    // One BE frame may be in the ring at a time until BEDOK proves the
+    // completion path. Without this the DHCP burst fills the ring, which is
+    // what wedged the machine in v0.10.1/v0.10.4.
+    if (fDataBeInFlight) {
+        IOLog("RTL8192EE: DATA TX busy (BEDOK not seen for previous BE frame)\n");
+        return kIOReturnBusy;
+    }
     const UInt16 entries = RTL8192EE_DATA_TX_ENTRIES;
     UInt32 idxReg = regRead32(REG_BEQ_TXBD_IDX);
     UInt16 rp = (UInt16)((idxReg >> 16) & 0xFFF);
@@ -1572,32 +1594,84 @@ IOReturn RTL8192EE::txDataFrame(const UInt8 *frame, UInt32 len) {
     UInt16 idx = (UInt16)(wp % entries);
     UInt8 *pkt = fTxDataPktVA + (UInt32)idx * RTL8192EE_DATA_PKT_CHUNK;
     UInt64 pktPhys = fTxDataPktPhys + (UInt64)idx * RTL8192EE_DATA_PKT_CHUNK;
+    // CCMP TX: Linux rtlwifi advertises IEEE80211_KEY_FLAG_GENERATE_IV, so
+    // mac80211 inserts the 8-byte CCMP header and hardware only encrypts the
+    // payload and appends the MIC. In STA mode mac80211 selects tx->sta->ptk
+    // even for a ToDS multicast DA, so every ToDS data frame uses key id 0.
+    const bool protect = ((frame[1] & 0x40) != 0) && fKeysInstalled &&
+                         ((frame[0] & 0x0C) == 0x08);
+    const UInt32 txSec = protect ? 3 : 0;
+    UInt32 txLen = len;
     UInt16 seq = (UInt16)(((frame[23] << 4) | (frame[22] >> 4)) & 0xFFF);
-    memcpy(pkt, frame, len);
+    if (protect) {
+        UInt32 hdrLen = 24;
+        if (frame[0] & 0x80)            // QoS data control
+            hdrLen += 2;
+        if ((frame[1] & 0x03) == 0x03)  // ToDS + FromDS (addr4)
+            hdrLen += 6;
+        if (len < hdrLen + 8)
+            return kIOReturnBadArgument;
+        UInt64 pn = __sync_add_and_fetch(&fTxPn, 1) & 0xFFFFFFFFFFFFULL;
+        memcpy(pkt, frame, hdrLen);
+        UInt8 *ccmp = pkt + hdrLen;
+        // IEEE 802.11 CCMP header order (mac80211 ccmp_pn2hdr):
+        // PN0, PN1, reserved, ExtIV|keyid, PN2, PN3, PN4, PN5.
+        ccmp[0] = (UInt8)pn;            // PN0
+        ccmp[1] = (UInt8)(pn >> 8);     // PN1
+        ccmp[2] = 0;                    // reserved
+        ccmp[3] = 0x20;                 // ExtIV, pairwise key id 0
+        ccmp[4] = (UInt8)(pn >> 16);    // PN2
+        ccmp[5] = (UInt8)(pn >> 24);    // PN3
+        ccmp[6] = (UInt8)(pn >> 32);    // PN4
+        ccmp[7] = (UInt8)(pn >> 40);    // PN5
+        memcpy(pkt + hdrLen + 8, frame + hdrLen, len - hdrLen);
+        txLen = len + 8;
+        static int gCcmpTxLog = 0;
+        if (gCcmpTxLog < 8) {
+            gCcmpTxLog++;
+            IOLog("RTL8192EE: CCMP TX hdr pn=0x%06llx len=%u->%u\n",
+                  pn, len, txLen);
+        }
+    } else {
+        memcpy(pkt, frame, len);
+    }
 
     volatile UInt32 *td = (volatile UInt32 *)(fTxDataDescVA +
         (UInt32)idx * RTL8192EE_TX_DESC_SIZE);
     for (int i = 0; i < 16; i++)
         td[i] = 0;
     txDescRMW(td, 0, 0x00FF0000, 40);             // offset (TX desc size)
-    txDescRMW(td, 0, 0x0000FFFF, len);            // pkt size
+    txDescRMW(td, 0, 0x0000FFFF, txLen);          // pkt size incl CCMP header
     txDescRMW(td, 0, (1U << 24), (frame[16] & 0x01) ? 1 : 0); // BMC from DA
     txDescRMW(td, 0, (1U << 27), 1);              // first seg
     txDescRMW(td, 0, (1U << 26), 1);              // last seg
     txDescRMW(td, 1, 0x0000007F, 0);              // macid 0
     txDescRMW(td, 1, 0x00001F00, QSLT_BE);        // BE fw queue
     txDescRMW(td, 1, 0x001F0000, fTxRateId & 0x1F); // rate id
+    // TX security type: 3 = AES-CCMP, 0 = clear. The MPDU carries the
+    // Protected bit plus the CCMP header above; hardware encrypts the payload
+    // and appends the MIC using the CAM entry.
+    txDescRMW(td, 1, 0x00C00000, txSec);
     txDescRMW(td, 3, (1U << 8), 1);               // use driver rate
     txDescRMW(td, 3, (1U << 10), 1);              // no fallback
     txDescRMW(td, 4, 0x0000007F, DESC_RATE6M);    // 6M OFDM (phone is OFDM-only)
     txDescRMW(td, 4, 0x00001F00, 0x1F);           // data fb limit
-    txDescRMW(td, 7, 0x0000FFFF, len);            // buffer size
+    txDescRMW(td, 7, 0x0000FFFF, txLen);          // buffer size incl CCMP header
     txDescRMW(td, 9, 0x00FFF000, seq);            // sequence number
     td[10] = (UInt32)(pktPhys & 0xFFFFFFFF);
+    static int gProtTxLogBe = 0;
+    if (txSec && gProtTxLogBe < 8) {
+        gProtTxLogBe++;
+        UInt32 td0 = td[0], td1 = td[1], td7 = td[7];
+        IOLog("RTL8192EE: PROT TX desc ring=BE len=%u qsel=%u sec=%u "
+              "macid=%u rateid=0x%02x td0=0x%08x td1=0x%08x td7=0x%08x\n",
+              txLen, (td1 >> 8) & 0x1F, (td1 >> 22) & 0x3, td1 & 0x7F,
+              (td1 >> 16) & 0x1F, td0, td1, td7);
+    }
 
     UInt64 descPhys = fTxDataDescPhys + (UInt64)idx * RTL8192EE_TX_DESC_SIZE;
-    UInt32 psb = (len + 40) / 256;
-    if (psb * 256 < (40 + len))
+    UInt32 psb = (txLen + 40) / 256;
+    if (psb * 256 < (40 + txLen))
         psb++;
     volatile UInt32 *bd = (volatile UInt32 *)(fTxDataBdVA +
         (UInt32)idx * (RTL8192EE_TX_BD_DWORDS * 4));
@@ -1607,17 +1681,23 @@ IOReturn RTL8192EE::txDataFrame(const UInt8 *frame, UInt32 len) {
     txDescRMW(bd, 0, 0x3FFF0000, psb);               // seg0 psb
     bd[1] = (UInt32)(descPhys & 0xFFFFFFFF);
     bd[2] = 0;
-    txDescRMW(bd, 4, 0x0000FFFF, len);               // seg1 len
+    txDescRMW(bd, 4, 0x0000FFFF, txLen);             // seg1 len incl CCMP header
     bd[5] = (UInt32)(pktPhys & 0xFFFFFFFF);
     bd[6] = 0;
 
     // v0.10.12: publish descriptor + packet before the WP doorbell.
+    // v0.11.3: arm the BE guard before the doorbell so an early BEDOK cannot
+    // clear a flag that is still false and leave the queue stuck afterwards.
+    fDataBeInFlight = true;
     __sync_synchronize();
     fTxDataWp = (UInt16)((wp + 1) % entries);
     regWrite16(REG_BEQ_TXBD_IDX, fTxDataWp);
-    if ((fTxDataSeq & 0xF) < 4)
-        IOLog("RTL8192EE: DATA TX queued idx=%u len=%u seq=%u BEQ IDX=0x%08x\n",
-              idx, len, seq, regRead32(REG_BEQ_TXBD_IDX));
+    UInt32 after = regRead32(REG_BEQ_TXBD_IDX);
+    if (fTxBeDone < 8 || (fTxBeDone & 0x1F) == 0)
+        IOLog("RTL8192EE: DATA TX submit idx=%u len=%u seq=%u beqDone=%u "
+              "BEQ IDX=0x%08x empty=0x%08x\n",
+              idx, txLen, seq, fTxBeDone, after,
+              regRead32(REG_TXPKT_EMPTY));
     return kIOReturnSuccess;
 }
 
@@ -1627,7 +1707,7 @@ IOReturn RTL8192EE::txMgmtFrameQ(const UInt8 *frame, UInt32 len, bool unicast,
     // driver rate, no fallback. Doorbell is the WP write; BD OWN stays 0.
     if (!fRegs || !fFirmwareLoaded || !fEnabled || !fHasMac)
         return kIOReturnNotReady;
-    if (!frame || len == 0 || len > RTL8192EE_TX_PKT_CHUNK)
+    if (!frame || len == 0 || len > RTL8192EE_TX_PKT_CHUNK - 8)
         return kIOReturnBadArgument;
     if (!fTxMgmtDescVA || !fTxMgmtBdVA || !fTxMgmtPktVA)
         return kIOReturnNotReady;
@@ -1652,34 +1732,73 @@ IOReturn RTL8192EE::txMgmtFrameQ(const UInt8 *frame, UInt32 len, bool unicast,
     UInt8 *pkt = fTxMgmtPktVA + (UInt32)idx * RTL8192EE_TX_PKT_CHUNK;
     UInt64 pktPhys = fTxMgmtPktPhys + (UInt64)idx * RTL8192EE_TX_PKT_CHUNK;
     // Sequence lives in the frame the caller built; mirror it into the desc.
+    const bool protect = ((frame[1] & 0x40) != 0) && fKeysInstalled &&
+                         ((frame[0] & 0x0C) == 0x08);
+    const UInt32 txSec = protect ? 3 : 0;
+    UInt32 txLen = len;
     UInt16 seq = (UInt16)(((frame[23] << 4) | (frame[22] >> 4)) & 0xFFF);
-    memcpy(pkt, frame, len);
+    if (protect) {
+        UInt32 hdrLen = 24;
+        if (frame[0] & 0x80)
+            hdrLen += 2;
+        if ((frame[1] & 0x03) == 0x03)
+            hdrLen += 6;
+        if (len < hdrLen + 8)
+            return kIOReturnBadArgument;
+        UInt64 pn = __sync_add_and_fetch(&fTxPn, 1) & 0xFFFFFFFFFFFFULL;
+        memcpy(pkt, frame, hdrLen);
+        UInt8 *ccmp = pkt + hdrLen;
+        ccmp[0] = (UInt8)pn;
+        ccmp[1] = (UInt8)(pn >> 8);
+        ccmp[2] = 0;
+        ccmp[3] = 0x20;
+        ccmp[4] = (UInt8)(pn >> 16);
+        ccmp[5] = (UInt8)(pn >> 24);
+        ccmp[6] = (UInt8)(pn >> 32);
+        ccmp[7] = (UInt8)(pn >> 40);
+        memcpy(pkt + hdrLen + 8, frame + hdrLen, len - hdrLen);
+        txLen = len + 8;
+    } else {
+        memcpy(pkt, frame, len);
+    }
 
     // TX desc (64B) for a management frame at 1M, driver rate.
     volatile UInt32 *td = (volatile UInt32 *)(fTxMgmtDescVA + (UInt32)idx * RTL8192EE_TX_DESC_SIZE);
     for (int i = 0; i < 16; i++)
         td[i] = 0;
     txDescRMW(td, 0, 0x00FF0000, 40);            // offset
-    txDescRMW(td, 0, 0x0000FFFF, len);           // pkt size
+    txDescRMW(td, 0, 0x0000FFFF, txLen);         // pkt size incl CCMP header
     txDescRMW(td, 0, (1U << 24), unicast ? 0 : 1); // broadcast bit
     txDescRMW(td, 0, (1U << 27), 1);             // first seg
     txDescRMW(td, 0, (1U << 26), 1);             // last seg
     txDescRMW(td, 1, 0x0000007F, fTxMacId & 0x7F); // macid (lab tunable)
     txDescRMW(td, 1, 0x00001F00, qsel & 0x1F);   // fw queue (default MGNT)
     txDescRMW(td, 1, 0x001F0000, fTxRateId & 0x1F); // rate id (0xC + MC)
+    // EAPOL frames have Protected=0 and sectype=0. Lab protected data frames
+    // carry the CCMP header inserted above; the MAC encrypts and appends MIC.
+    txDescRMW(td, 1, 0x00C00000, txSec);
     txDescRMW(td, 3, (1U << 8), 1);              // use driver rate
     txDescRMW(td, 3, (1U << 10), 1);             // no fallback
     txDescRMW(td, 4, 0x0000007F, fTxRate & 0x7F); // rate
     txDescRMW(td, 4, 0x00001F00, 0x1F);          // data fb limit
     txDescRMW(td, 4, 0x001E000, 0x0F);           // rts fb limit
-    txDescRMW(td, 7, 0x0000FFFF, len);           // buffer size
+    txDescRMW(td, 7, 0x0000FFFF, txLen);         // buffer size incl CCMP header
     txDescRMW(td, 9, 0x00FFF000, seq);           // sequence number
     td[10] = (UInt32)(pktPhys & 0xFFFFFFFF);    // packet address
+    static int gProtTxLogMgnt = 0;
+    if (txSec && gProtTxLogMgnt < 8) {
+        gProtTxLogMgnt++;
+        UInt32 td0 = td[0], td1 = td[1], td7 = td[7];
+        IOLog("RTL8192EE: PROT TX desc ring=MGNT len=%u qsel=%u sec=%u "
+              "macid=%u rateid=0x%02x td0=0x%08x td1=0x%08x td7=0x%08x\n",
+              txLen, (td1 >> 8) & 0x1F, (td1 >> 22) & 0x3, td1 & 0x7F,
+              (td1 >> 16) & 0x1F, td0, td1, td7);
+    }
 
     // Buffer desc: seg0 = TX desc, seg1 = packet; OWN stays 0 (WP doorbell).
     UInt64 descPhys = fTxMgmtDescPhys + (UInt64)idx * RTL8192EE_TX_DESC_SIZE;
-    UInt32 psb = (len + 40) / 256;
-    if (psb * 256 < (40 + len))
+    UInt32 psb = (txLen + 40) / 256;
+    if (psb * 256 < (40 + txLen))
         psb++;
     volatile UInt32 *bd = (volatile UInt32 *)(fTxMgmtBdVA + (UInt32)idx * (RTL8192EE_TX_BD_DWORDS * 4));
     for (int i = 0; i < 16; i++)
@@ -1689,7 +1808,7 @@ IOReturn RTL8192EE::txMgmtFrameQ(const UInt8 *frame, UInt32 len, bool unicast,
     txDescRMW(bd, 0, (1U << 31), 0);             // seg0 OWN (doorbell via WP)
     bd[1] = (UInt32)(descPhys & 0xFFFFFFFF);    // seg0 addr
     bd[2] = 0;
-    txDescRMW(bd, 4, 0x0000FFFF, len);           // seg1 len
+    txDescRMW(bd, 4, 0x0000FFFF, txLen);         // seg1 len incl CCMP header
     txDescRMW(bd, 4, (1U << 31), 0);             // seg1 AMSDU off
     bd[5] = (UInt32)(pktPhys & 0xFFFFFFFF);     // seg1 addr
     bd[6] = 0;
@@ -1711,7 +1830,7 @@ IOReturn RTL8192EE::txMgmtFrameQ(const UInt8 *frame, UInt32 len, bool unicast,
     regWrite16(REG_MGQ_TXBD_IDX, fTxMgmtWp);
     UInt32 after = regRead32(REG_MGQ_TXBD_IDX);
     IOLog("RTL8192EE: MGMT TX queued (idx=%u seq=%u len=%u ucast=%d TXPAUSE=0x%02x MGQ IDX=0x%08x)\n",
-          idx, seq, len, unicast ? 1 : 0, regRead8(REG_TXPAUSE), after);
+          idx, seq, txLen, unicast ? 1 : 0, regRead8(REG_TXPAUSE), after);
     fTxMgmtSubmitted++;
     // The data guard was armed before the doorbell (see above); MGNTDOK is
     // the only thing that clears it.
@@ -1797,33 +1916,44 @@ void RTL8192EE::setFwMediaStatus(bool connected) {
     sendH2C(1, sizeof(p), p);
 }
 
-IOReturn RTL8192EE::labSendArp(UInt32 targetIp, UInt32 sourceIp, UInt32 qsel) {
-    // One hand-built broadcast ARP request through the proven MGNT ring.
-    // The BSD interface is not involved at all: the link may stay down and
-    // RX only counts/logs frames, so a bad result cannot drag the network
-    // stack (or a DHCP client) into the crash.
+IOReturn RTL8192EE::labSendArp(UInt32 targetIp, UInt32 sourceIp, UInt32 qsel,
+                               UInt32 protect, UInt32 unicast, UInt32 qos,
+                               UInt32 ring) {
+    // One hand-built ARP request. ring=0 is the MGNT ring (management frames
+    // are proven over the air but protected data is not); ring=1 is the real
+    // BE data ring, guarded by BEDOK. The BSD interface is not involved and
+    // the link may stay in dataMode 0.
     if (!fRegs || !fFirmwareLoaded || !fEnabled || !fHasMac)
         return kIOReturnNotReady;
     if (!fAssociated)
         return kIOReturnNotReady;
-    UInt8 frame[32 + 28];
+    const bool wantProt = (protect != 0) && fKeysInstalled;
+    const bool wantUcast = (unicast != 0);
+    const bool wantQos = (qos != 0);
+    const UInt32 hdr = wantQos ? 26 : 24;
+    UInt8 frame[64];
     bzero(frame, sizeof(frame));
-    frame[0] = 0x08; frame[1] = 0x01;               // data, ToDS
+    frame[0] = (UInt8)(wantQos ? 0x88 : 0x08);      // data / QoS data, ToDS
+    frame[1] = (UInt8)(0x01 | (wantProt ? 0x40 : 0x00));
     memcpy(frame + 4, fConnectBssid, 6);            // addr1: RA = BSSID
     memcpy(frame + 10, fMacAddr.bytes, 6);          // addr2: TA = us
-    for (int i = 0; i < 6; i++)
-        frame[16 + i] = 0xFF;                       // addr3: broadcast DA
+    if (wantUcast)
+        memcpy(frame + 16, fConnectBssid, 6);       // addr3: DA = AP
+    else
+        memset(frame + 16, 0xFF, 6);                // addr3: broadcast DA
     UInt16 seq = (UInt16)(fTxDataSeq & 0xFFF);
     fTxDataSeq = (UInt16)((fTxDataSeq + 1) & 0xFFF);
-    // seq_ctrl = (sequence << 4) | fragment; frag is always 0 here.
-    // (Putting the low nibble in bits 0-3 made every data frame a
-    // stray fragment, which the AP's defragmentation drops.)
     frame[22] = (UInt8)((seq << 4) & 0xF0);
     frame[23] = (UInt8)((seq >> 4) & 0xFF);
-    frame[24] = 0xAA; frame[25] = 0xAA; frame[26] = 0x03;
-    frame[27] = 0x00; frame[28] = 0x00; frame[29] = 0x00;
-    frame[30] = 0x08; frame[31] = 0x06;             // ARP
-    UInt8 *a = frame + 32;
+    if (wantQos) {
+        frame[24] = 0x00;                           // TID 0, no A-MSDU
+        frame[25] = 0x00;
+    }
+    UInt8 *llc = frame + hdr;
+    llc[0] = 0xAA; llc[1] = 0xAA; llc[2] = 0x03;
+    llc[3] = 0x00; llc[4] = 0x00; llc[5] = 0x00;
+    llc[6] = 0x08; llc[7] = 0x06;                   // ARP
+    UInt8 *a = llc + 8;
     a[0] = 0x00; a[1] = 0x01;                       // htype: ethernet
     a[2] = 0x08; a[3] = 0x00;                       // ptype: IPv4
     a[4] = 6; a[5] = 4;                             // hlen / plen
@@ -1831,14 +1961,29 @@ IOReturn RTL8192EE::labSendArp(UInt32 targetIp, UInt32 sourceIp, UInt32 qsel) {
     memcpy(a + 8, fMacAddr.bytes, 6);               // sha
     UInt32 spa = OSSwapHostToBigInt32(sourceIp);
     memcpy(a + 14, &spa, 4);
+    if (wantUcast)
+        memcpy(a + 18, fConnectBssid, 6);           // tha
     UInt32 tpa = OSSwapHostToBigInt32(targetIp);
     memcpy(a + 24, &tpa, 4);
-    IOLog("RTL8192EE: LAB ARP who-has %u.%u.%u.%u tell %u.%u.%u.%u qsel=0x%02x\n",
+    UInt32 flen = hdr + 8 + 28;
+    IOLog("RTL8192EE: LAB ARP who-has %u.%u.%u.%u tell %u.%u.%u.%u "
+          "prot=%u ucast=%u qos=%u qsel=0x%02x ring=%s len=%u\n",
           (targetIp >> 24) & 0xFF, (targetIp >> 16) & 0xFF,
           (targetIp >> 8) & 0xFF, targetIp & 0xFF,
           (sourceIp >> 24) & 0xFF, (sourceIp >> 16) & 0xFF,
-          (sourceIp >> 8) & 0xFF, sourceIp & 0xFF, qsel & 0x1F);
-    return txMgmtFrameQ(frame, sizeof(frame), false, (UInt8)(qsel & 0x1F));
+          (sourceIp >> 8) & 0xFF, sourceIp & 0xFF,
+          wantProt ? 1 : 0, wantUcast ? 1 : 0, wantQos ? 1 : 0,
+          qsel & 0x1F, ring ? "BE" : "MGNT", flen);
+    if (ring) {
+        // The BE descriptor always selects QSLT_BE (0x00); qsel is ignored
+        // here so the lab can vary the 802.11 header independently.
+        if (fDataBeInFlight) {
+            IOLog("RTL8192EE: LAB BE refused (previous BEDOK outstanding)\n");
+            return kIOReturnBusy;
+        }
+        return txDataFrame(frame, flen);
+    }
+    return txMgmtFrameQ(frame, flen, wantUcast, (UInt8)(qsel & 0x1F));
 }
 
 // Internet checksum over an IPv4 header (big-endian byte order in memory).
@@ -2082,23 +2227,30 @@ void RTL8192EE::setDataLink(bool up) {
               b6[0], b6[1], b6[2], b6[3], b6[4], b6[5], fAssocAid);
     } else {
         fDataTxInFlight = false;
+        fDataBeInFlight = false;
         setLinkStatus(kIONetworkLinkValid, nullptr, 0);
     }
 }
 
 void RTL8192EE::setDataMode(UInt32 mode) {
-    if (mode >= 3) {
-        // The BE ring froze the machine twice under sustained DHCP
-        // traffic (v0.10.1 and v0.10.4), so it stays disabled until the
-        // TX completion/report path is implemented. Mode 3 aliases to the
-        // stable MGNT-ring data path.
-        IOLog("RTL8192EE: data mode 3 disabled (BE ring unstable), using MGNT ring\n");
+    if (mode > 3) {
+        IOLog("RTL8192EE: invalid data mode %u, using MGNT ring\n", mode);
+        mode = 2;
+    }
+    if (mode == 3 &&
+        (!fTxDataDescVA || !fTxDataBdVA || !fTxDataPktVA)) {
+        IOLog("RTL8192EE: BE ring unavailable, using MGNT ring\n");
         mode = 2;
     }
     UInt32 oldMode = fDataMode;
     fDataMode = mode;
-    if (oldMode != mode)
-        fDataTxInFlight = false;   // v0.10.14: fresh guard on a mode change
+    if (oldMode != mode) {
+        // v0.10.14: fresh guards on a mode change. The BE path now has its
+        // own one-frame-in-flight guard released by BEDOK; the old freeze
+        // happened when DHCP filled an unguarded BE ring.
+        fDataTxInFlight = false;
+        fDataBeInFlight = false;
+    }
     if (!fRegs)
         return;
     if (fAssociated) {
@@ -2130,21 +2282,56 @@ bool RTL8192EE::sweepChannels(UInt32 dwellMs) {
 }
 
 IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
-                                UInt32 *aidOut) {
-    // Open-network association: resolve BSSID from the scan cache, TX auth
-    // (open seq 1), poll for the auth response, TX assoc req, poll for the
-    // assoc response. Blocking with bounded sleeps; caller is a control tool.
+                                 UInt32 *aidOut) {
+    return connectSsidInternal(ssid, ssidLen, nullptr, 0, aidOut);
+}
+
+IOReturn RTL8192EE::connectSsidWpa2(const char *ssid, UInt8 ssidLen,
+                                    const char *passphrase, UInt8 passLen,
+                                    UInt32 *aidOut) {
+    if (!passphrase)
+        return kIOReturnBadArgument;
+    return connectSsidInternal(ssid, ssidLen, passphrase, passLen, aidOut);
+}
+
+IOReturn RTL8192EE::connectSsidInternal(const char *ssid, UInt8 ssidLen,
+                                        const char *passphrase, UInt8 passLen,
+                                        UInt32 *aidOut) {
+    // Association: resolve BSSID from the scan cache, TX auth (open seq 1),
+    // poll for the auth response, TX assoc req, poll for the assoc response.
+    // For WPA2 the assoc request carries an RSN IE and this thread waits for
+    // the EAPOL 4-way, which is serviced by the RX workloop.
+    bool wantWpa2 = (passphrase != nullptr);
     if (!ssid || ssidLen == 0 || ssidLen > 32)
         return kIOReturnBadArgument;
+    if (wantWpa2 && !((passLen >= 8 && passLen <= 63) || passLen == 64)) {
+        IOLog("RTL8192EE: WPA2 passphrase length %u invalid (8..63 or 64 hex)\n",
+              passLen);
+        return kIOReturnBadArgument;
+    }
     if (!fRegs || !fFirmwareLoaded || !fEnabled || !fHasMac)
         return kIOReturnNotReady;
     if (fTxOff) {
         IOLog("RTL8192EE: connect refused (txoff=1, RX-only soak)\n");
         return kIOReturnNotReady;
     }
+    // A new connect must never inherit a previous PMK, PTK, CAM entry or
+    // replay counter. Clear the hardware CAM before touching the new AP.
+    clearKeys();
+    clearWpaState();
+    // A WPA2 connect is always staged: even if a previous session left full
+    // mode enabled, keep BSD output down until the 4-way completes and the
+    // operator explicitly runs "setdata 2". Otherwise a queued frame could
+    // leave unprotected while the AP expects the pairwise key, and a
+    // successful connect would auto-open the link without the runbook step.
+    if (wantWpa2) {
+        fDataMode = 0;
+        fDataTxInFlight = false;
+        fDataBeInFlight = false;
+    }
     // A new connect tears down the old link and sweeps every channel: the
     // AP may sit anywhere and passive scanning only covers the tuned one.
-    if (fAssociated) {
+    if (fAssociated || wantWpa2) {
         fAssociated = false;
         setLinkStatus(kIONetworkLinkValid, nullptr, 0);
     }
@@ -2154,6 +2341,9 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
     // connect authenticate against a dead randomized MAC.
     fBssCount = 0;
     bzero(fBssCache, sizeof(fBssCache));
+    bzero(fBssCap, sizeof(fBssCap));
+    bzero(fBssRsnLen, sizeof(fBssRsnLen));
+    bzero(fBssRsnIe, sizeof(fBssRsnIe));
     sweepChannels(110);
     // Freshen the cache first: the phone randomizes its BSSID per session,
     // so a cached entry may already be stale. Same SSID can appear under
@@ -2165,6 +2355,7 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
     const UInt8 *bssid = nullptr;
     UInt32 bestCount = 0;
     UInt32 nMatches = 0;
+    UInt32 bestIndex = 0xFFFFFFFF;
     for (UInt32 i = 0; i < fBssCount; i++) {
         if (fBssCache[i].ssidLen == ssidLen &&
             memcmp(fBssCache[i].ssid, ssid, ssidLen) == 0) {
@@ -2172,6 +2363,7 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
             if (!bssid || fBssCache[i].count > bestCount) {
                 bssid = fBssCache[i].bssid;
                 bestCount = fBssCache[i].count;
+                bestIndex = i;
             }
         }
     }
@@ -2208,6 +2400,47 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
     } else {
         IOLog("RTL8192EE: connect: AP channel unknown, staying on %u\n",
               fChannel);
+    }
+
+    if (wantWpa2) {
+        if (bestIndex >= fBssCount) {
+            IOLog("RTL8192EE: WPA2 connect: BSS index lost\n");
+            fWpaStatus = 0x05;
+            return kIOReturnNotFound;
+        }
+        bool groupCcmp = false;
+        if (!rsnIeSupportsCcmpPsk(fBssRsnIe[bestIndex], fBssRsnLen[bestIndex],
+                                  &groupCcmp)) {
+            IOLog("RTL8192EE: WPA2 connect: AP has no usable RSN PSK/CCMP IE (len=%u)\n",
+                  fBssRsnLen[bestIndex]);
+            fWpaStatus = 0x03;
+            return kIOReturnUnsupported;
+        }
+        if (!groupCcmp) {
+            IOLog("RTL8192EE: WPA2 connect: group cipher is not CCMP (TKIP unsupported)\n");
+            fWpaStatus = 0x04;
+            return kIOReturnUnsupported;
+        }
+        if (!derivePmk(passphrase, passLen, (const UInt8 *)ssid, ssidLen)) {
+            fWpaStatus = 0x01;
+            return kIOReturnBadArgument;
+        }
+        UInt32 rsnLen = buildRsnIe(fAssocRsnIe, sizeof(fAssocRsnIe));
+        if (rsnLen == 0) {
+            fWpaStatus = 0x02;
+            return kIOReturnError;
+        }
+        fAssocRsnLen = (UInt8)rsnLen;
+        fWpa2Active = true;
+        fWpaState = kRTL8192EEWpaWaitMsg1;
+        fWpaStatus = 1;
+        fEapolRx = 0;
+        fEapolTx = 0;
+        IOLog("RTL8192EE: WPA2 connect: RSN IE len=%u, waiting for EAPOL\n",
+              fAssocRsnLen);
+    } else {
+        fAssocRsnLen = 0;
+        fWpa2Active = false;
     }
 
     IOLog("RTL8192EE: connect: auth to %02x:%02x:%02x:%02x:%02x:%02x (%u candidates, %u sightings)\n",
@@ -2253,17 +2486,28 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
     }
     if (!fAuthDone) {
         IOLog("RTL8192EE: connect: auth response timeout\n");
+        if (wantWpa2) {
+            fWpaStatus = 0x31;
+            fWpaState = kRTL8192EEWpaFailed;
+            fWpa2Active = false;
+        }
         return kIOReturnTimeout;
     }
     if (fAuthStatus != 0) {
         IOLog("RTL8192EE: connect: auth rejected, status %u\n", fAuthStatus);
+        if (wantWpa2) {
+            fWpaStatus = 0x32;
+            fWpaState = kRTL8192EEWpaFailed;
+            fWpa2Active = false;
+        }
         return kIOReturnError;
     }
     IOLog("RTL8192EE: connect: authenticated\n");
 
-    // 2. Association request: capab ESS, listen 10, SSID + rates.
+    // 2. Association request: capab ESS, listen 10, SSID + rates (+ RSN).
     seq = fTxMgmtSeq;
-    UInt8 assoc[28 + 32 + 10];
+    UInt8 assoc[28 + 32 + 10 + 64];
+    bzero(assoc, sizeof(assoc));
     assoc[0] = 0x00; assoc[1] = 0x00; // mgmt / association request
     assoc[2] = 0x00; assoc[3] = 0x00;
     for (int i = 0; i < 6; i++) {
@@ -2273,7 +2517,11 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
     }
     assoc[22] = (UInt8)((seq << 4) & 0xF0);
     assoc[23] = (UInt8)((seq >> 4) & 0xFF);
-    assoc[24] = 0x21; assoc[25] = 0x04; // capability: ESS+ShortPreamble+ShortSlot, no Privacy
+    UInt16 assocCap = 0x0421;         // ESS + ShortPreamble + ShortSlot
+    if (wantWpa2)
+        assocCap |= 0x0010;           // Privacy
+    assoc[24] = (UInt8)(assocCap & 0xFF);
+    assoc[25] = (UInt8)(assocCap >> 8);
     assoc[26] = 0x0A; assoc[27] = 0x00; // listen interval 10
     assoc[28] = 0x00; assoc[29] = ssidLen;
     memcpy(&assoc[30], ssid, ssidLen);
@@ -2284,6 +2532,14 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
     assoc[pos + 6] = 0x0C; assoc[pos + 7] = 0x12;
     assoc[pos + 8] = 0x18; assoc[pos + 9] = 0x24;
     UInt32 assocLen = pos + 10;
+    if (wantWpa2 && fAssocRsnLen) {
+        if (assocLen + fAssocRsnLen > sizeof(assoc)) {
+            IOLog("RTL8192EE: WPA2 connect: assoc frame overflow\n");
+            return kIOReturnError;
+        }
+        memcpy(assoc + assocLen, fAssocRsnIe, fAssocRsnLen);
+        assocLen += fAssocRsnLen;
+    }
     fAssocDone = false;
     fAssocStatus = 0;
     for (int attempt = 0; attempt < 4 && !fAssocDone; attempt++) {
@@ -2302,13 +2558,49 @@ IOReturn RTL8192EE::connectSsid(const char *ssid, UInt8 ssidLen,
     }
     if (!fAssocDone) {
         IOLog("RTL8192EE: connect: assoc response timeout\n");
+        if (wantWpa2) {
+            fWpaStatus = 0x33;
+            fWpaState = kRTL8192EEWpaFailed;
+            fWpa2Active = false;
+        }
         return kIOReturnTimeout;
     }
     if (fAssocStatus != 0) {
         IOLog("RTL8192EE: connect: assoc rejected, status %u\n", fAssocStatus);
+        if (wantWpa2) {
+            fWpaStatus = 0x34;
+            fWpaState = kRTL8192EEWpaFailed;
+            fWpa2Active = false;
+        }
         return kIOReturnError;
     }
     fAssociated = true;
+    if (wantWpa2) {
+        // The RX workloop runs the EAPOL state machine. This control thread
+        // only waits; it must not hold a lock the RX path needs.
+        for (int t = 0; t < 500 &&
+                        fWpaState != kRTL8192EEWpaDone &&
+                        fWpaState != kRTL8192EEWpaFailed; t++) {
+            IOSleep(10);
+        }
+        if (fWpaState != kRTL8192EEWpaDone) {
+            IOLog("RTL8192EE: WPA2 4-way %s (status=0x%x eapol rx=%u tx=%u)\n",
+                  fWpaState == kRTL8192EEWpaFailed ? "failed" : "timed out",
+                  fWpaStatus, fEapolRx, fEapolTx);
+            if (fWpaState != kRTL8192EEWpaFailed) {
+                fWpaState = kRTL8192EEWpaFailed;
+                fWpaStatus = 0x30;
+            }
+            fAssociated = false;
+            fWpa2Active = false;
+            clearKeys();
+            setLinkStatus(kIONetworkLinkValid, nullptr, 0);
+            return kIOReturnTimeout;
+        }
+        fWpa2Active = false;
+        IOLog("RTL8192EE: WPA2 handshake complete (status=0x%x eapol rx=%u tx=%u)\n",
+              fWpaStatus, fEapolRx, fEapolTx);
+    }
     setDataLink(true);
     if (aidOut)
         *aidOut = fAssocAid;
@@ -2446,11 +2738,12 @@ void RTL8192EE::enableInterrupts() {
     // C2H consumer, and an unserviced level source re-asserts forever and
     // hard-freezes the workloop. TX reports are only requested via SPE_RPT
     // (never set here), so nothing is lost.
-    regWrite32(REG_HIMR, IMR_ROK | IMR_RDU | IMR_BIT20 | IMR_MGNTDOK);
+    regWrite32(REG_HIMR, IMR_ROK | IMR_RDU | IMR_BIT20 | IMR_MGNTDOK |
+                         IMR_BEDOK);
     regWrite32(REG_HIMRE, 0);
     fInterruptSrc->enable();
     fInterruptArmed = true;
-    IOLog("RTL8192EE: interrupts unmasked (ROK|RDU|BIT20|MGNTDOK=0x%08x), source enabled\n",
+    IOLog("RTL8192EE: interrupts unmasked (ROK|RDU|BIT20|MGNTDOK|BEDOK=0x%08x), source enabled\n",
           regRead32(REG_HIMR));
 }
 
@@ -2506,7 +2799,7 @@ void RTL8192EE::handleInterrupt() {
     // millions/sec and pin the workloop forever (looks like a system hang).
     // If we see 20k consecutive IRQs that carry no RX/mgmt work, mask all
     // interrupts and keep the machine alive.
-    if (!(isr & (IMR_ROK | IMR_RDU | IMR_MGNTDOK))) {
+    if (!(isr & (IMR_ROK | IMR_RDU | IMR_MGNTDOK | IMR_BEDOK))) {
         if (++fStormCount > 20000) {
             fStormMasked = true;
             maskInterrupts();
@@ -2578,6 +2871,13 @@ void RTL8192EE::handleInterrupt() {
             fRduStall = 0;
             fRduResyncs = 0;
         }
+    }
+    if (isr & IMR_BEDOK) {
+        fTxBeDone++;
+        bool beDone = fDataBeInFlight;
+        fDataBeInFlight = false;
+        IOLog("RTL8192EE: BE TX done #%u HISR=0x%08x%s\n", fTxBeDone, isr,
+              beDone ? " (BE guard released)" : "");
     }
     if (isr & IMR_MGNTDOK) {
         fTxMgmtOk++;
@@ -2707,15 +3007,23 @@ void RTL8192EE::drainRxForensic(UInt32 idx, UInt32 w0) {
 }
 
 void RTL8192EE::noteBss(const UInt8 *bssid, const UInt8 *ssid, UInt8 ssidLen,
-                        UInt32 channel) {
+                        UInt32 channel, UInt16 cap, const UInt8 *rsnIe,
+                        UInt8 rsnLen) {
     // Scan cache: match by BSSID, refresh SSID when a non-empty one arrives.
     if (!bssid)
         return;
+    if (rsnLen > 64)
+        rsnLen = 0;
     for (UInt32 i = 0; i < fBssCount; i++) {
         if (memcmp(fBssCache[i].bssid, bssid, 6) == 0) {
             fBssCache[i].count++;
             if (channel >= 1 && channel <= 14)
                 fBssCache[i].channel = channel;
+            fBssCap[i] = cap;
+            if (rsnLen) {
+                memcpy(fBssRsnIe[i], rsnIe, rsnLen);
+                fBssRsnLen[i] = rsnLen;
+            }
             if (ssidLen > 0 && ssidLen <= 32 &&
                 (fBssCache[i].ssidLen == 0 ||
                  memcmp(fBssCache[i].ssid, ssid, ssidLen) != 0)) {
@@ -2728,7 +3036,8 @@ void RTL8192EE::noteBss(const UInt8 *bssid, const UInt8 *ssid, UInt8 ssidLen,
     }
     if (fBssCount >= 32)
         return;
-    RTL8192EEBss *e = &fBssCache[fBssCount++];
+    UInt32 idx = fBssCount++;
+    RTL8192EEBss *e = &fBssCache[idx];
     memcpy(e->bssid, bssid, 6);
     e->ssidLen = (ssidLen <= 32) ? ssidLen : 0;
     for (int i = 0; i < 33; i++)
@@ -2737,6 +3046,10 @@ void RTL8192EE::noteBss(const UInt8 *bssid, const UInt8 *ssid, UInt8 ssidLen,
         memcpy(e->ssid, ssid, ssidLen);
     e->count = 1;
     e->channel = (channel >= 1 && channel <= 14) ? channel : 0;
+    fBssCap[idx] = cap;
+    fBssRsnLen[idx] = rsnLen;
+    if (rsnLen)
+        memcpy(fBssRsnIe[idx], rsnIe, rsnLen);
 }
 
 bool RTL8192EE::copyScan(RTL8192EEScan *out) {
@@ -2834,10 +3147,14 @@ void RTL8192EE::copyConnect(RTL8192EEConnect *out) {
     out->aid        = fAssocAid;
     out->notForUs   = fNotForUs;
     out->channel    = fConnectChannel;
+    out->wpaState   = fWpaState;
+    out->wpaStatus  = fWpaStatus;
+    out->keysInstalled = fKeysInstalled ? 1 : 0;
 }
 
 
-void RTL8192EE::handleDataFrame(const UInt8 *mpdu, UInt32 len) {
+void RTL8192EE::handleDataFrame(const UInt8 *mpdu, UInt32 len,
+                                bool decrypted, bool icvErr) {
     // FromDS data frame (AP -> STA): strip 802.11 + LLC/SNAP, rebuild the
     // Ethernet header from addr1 (DA) / addr3 (SA) and hand it to the stack.
     if (!mpdu || len < 24)
@@ -2848,7 +3165,7 @@ void RTL8192EE::handleDataFrame(const UInt8 *mpdu, UInt32 len) {
     bool prot = (fc & 0x4000) != 0;
     bool order = (fc & 0x8000) != 0;
     UInt8 subtype = (UInt8)((fc >> 4) & 0xF);
-    if (!fromds || tods || prot || order)
+    if (!fromds || tods || order)
         return;
     bool qos = (subtype & 0x8) != 0;
     if (subtype != 0 && !qos)
@@ -2862,13 +3179,64 @@ void RTL8192EE::handleDataFrame(const UInt8 *mpdu, UInt32 len) {
     const UInt8 *sa = mpdu + 16;       // addr3 = source
     if ((da[0] & 1) == 0 && memcmp(da, fMacAddr.bytes, 6) != 0)
         return;                        // not addressed to us
-    const UInt8 *llc = mpdu + hdr;
+
+    // CCMP frames arrive with the 802.11 Protected bit set. RTL92EE leaves
+    // the 8-byte CCMP header and 8-byte MIC in the MPDU (the same layout
+    // mac80211 strips after RX_FLAG_DECRYPTED). Also tolerate a future
+    // hardware/firmware variant that strips both, by locating the LLC/SNAP.
+    UInt32 ccmpHdr = 0;
+    UInt32 micLen = 0;
+    if (prot) {
+        if (!decrypted || icvErr) {
+            fRxDrop++;
+            if (fRxDrop <= 8)
+                IOLog("RTL8192EE: WPA RX drop protected swdec=%d icv=%d len=%u\n",
+                      decrypted ? 0 : 1, icvErr ? 1 : 0, len);
+            return;
+        }
+        if (len >= hdr + 8 + 8 + 8 &&
+            !(mpdu[hdr] == 0xAA && mpdu[hdr + 1] == 0xAA &&
+              mpdu[hdr + 2] == 0x03) &&
+            mpdu[hdr + 8] == 0xAA && mpdu[hdr + 9] == 0xAA &&
+            mpdu[hdr + 10] == 0x03) {
+            ccmpHdr = 8;
+            micLen = 8;
+        } else if (mpdu[hdr] == 0xAA && mpdu[hdr + 1] == 0xAA &&
+                   mpdu[hdr + 2] == 0x03) {
+            ccmpHdr = 0;
+            micLen = 0;
+        } else {
+            if (fRxDrop <= 8)
+                IOLog("RTL8192EE: WPA RX protected frame has no LLC (len=%u prot=1)\n",
+                      len);
+            fRxDrop++;
+            return;
+        }
+    }
+    if (prot && gWpaRxTrace < 4) {
+        gWpaRxTrace++;
+        IOLog("RTL8192EE: WPA RX layout len=%u hdr=%u ccmp=%u mic=%u fc=%04x bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+              len, hdr, ccmpHdr, micLen, fc,
+              mpdu[hdr], mpdu[hdr + 1], mpdu[hdr + 2], mpdu[hdr + 3],
+              mpdu[hdr + 4], mpdu[hdr + 5], mpdu[hdr + 6], mpdu[hdr + 7]);
+    }
+    const UInt8 *llc = mpdu + hdr + ccmpHdr;
     if (llc[0] != 0xAA || llc[1] != 0xAA || llc[2] != 0x03)
         return;
-    UInt32 paylen = len - hdr - 8;
+    if (len < hdr + ccmpHdr + micLen + 8)
+        return;
+    UInt32 paylen = len - hdr - ccmpHdr - micLen - 8;
     UInt32 ethlen = 14 + paylen;
     if (ethlen < 14 || ethlen > 1600)
         return;
+
+    // EAPOL must reach the in-kext supplicant, never the Ethernet stack.
+    // Initial 4-way frames are unprotected; group-key updates may be CCMP.
+    if (llc[6] == 0x88 && llc[7] == 0x8e) {
+        handleEapolFrame(llc + 8, paylen);
+        return;
+    }
+
     fRxData++;
     if (llc[6] == 0x08 && llc[7] == 0x06 && paylen >= 28) {
         const UInt8 *arp = llc + 8;
@@ -2977,15 +3345,17 @@ void RTL8192EE::parseRxBuffer(UInt32 idx) {
     // in RCR_ACCEPT_ALL, so no FCS is appended either.
     UInt32 len = d0 & 0x3FFF;
     bool crcErr = (d0 & (1U << 14)) != 0;
+    bool icvErr = (d0 & (1U << 15)) != 0;
+    bool decrypted = (d0 & (1U << 27)) == 0;
     UInt32 drvinfo = ((d0 >> 16) & 0xF) * 8;
     UInt32 shift = (d0 >> 24) & 0x3;
     UInt32 rxmcs = ((UInt32 *)buf)[3] & 0x7F;
     fRxFrames++;
-    if (crcErr || len < 24 || len > RTL8192EE_RX_BUF_SIZE - 64) {
+    if (crcErr || icvErr || len < 24 || len > RTL8192EE_RX_BUF_SIZE - 64) {
         fRxDrop++;
         if (fRxFrames <= 12 || (fRxFrames & 0x3F) == 0)
-            IOLog("RTL8192EE: RX drop len=%u crcErr=%d\n",
-                  len, crcErr ? 1 : 0);
+            IOLog("RTL8192EE: RX drop len=%u crcErr=%d icvErr=%d\n",
+                  len, crcErr ? 1 : 0, icvErr ? 1 : 0);
         return;
     }
     UInt8 *mpdu = buf + 24 + drvinfo + shift; // 24B rx_desc + drvinfo + shift
@@ -3046,7 +3416,7 @@ void RTL8192EE::parseRxBuffer(UInt32 idx) {
                   fRxOwnProbe);
     }
     if (type == 2) {
-        handleDataFrame(mpdu, len);
+        handleDataFrame(mpdu, len, decrypted, icvErr);
     }
     if (type == 0 && (subtype == 8 || subtype == 5)) {
         // Beacon (8) and probe response (5): 24B header (BSSID = addr3 at
@@ -3055,8 +3425,11 @@ void RTL8192EE::parseRxBuffer(UInt32 idx) {
             fBeacons++;
         char ssid[33];
         UInt8 ssidLen = 0;
+        UInt8 rsnIe[64];
+        UInt8 rsnLen = 0;
         for (int i = 0; i < 33; i++)
             ssid[i] = 0;
+        bzero(rsnIe, sizeof(rsnIe));
         UInt32 bssChannel = 0;
         UInt16 cap = (len >= 36) ? (UInt16)(mpdu[34] | (mpdu[35] << 8)) : 0;
         bool hasRsn = false, hasWpa = false;
@@ -3082,6 +3455,10 @@ void RTL8192EE::parseRxBuffer(UInt32 idx) {
                     bssChannel = ies[p + 2];
                 } else if (id == 48) {
                     hasRsn = true;
+                    if (elen + 2 <= sizeof(rsnIe)) {
+                        memcpy(rsnIe, ies + p, elen + 2);
+                        rsnLen = (UInt8)(elen + 2);
+                    }
                 } else if (id == 221 && elen >= 4 &&
                            ies[p + 2] == 0x00 && ies[p + 3] == 0x50 &&
                            ies[p + 4] == 0xF2 && ies[p + 5] == 0x01) {
@@ -3090,7 +3467,8 @@ void RTL8192EE::parseRxBuffer(UInt32 idx) {
                 p += 2 + elen;
             }
         }
-        noteBss(mpdu + 16, (const UInt8 *)ssid, ssidLen, bssChannel);
+        noteBss(mpdu + 16, (const UInt8 *)ssid, ssidLen, bssChannel, cap,
+                rsnIe, rsnLen);
         if (subtype == 5 && memcmp(mpdu + 4, fMacAddr.bytes, 6) == 0) {
             // A probe response to OUR address proves the TX chain radiates.
             fProbeRespForUs++;
@@ -3179,6 +3557,11 @@ void RTL8192EE::fillStatus(RTL8192EEStatus *s) {
     s->rxData      = fRxData;
     s->dataMode    = fDataMode;
     s->dataTxThrottled = fDataTxThrottled;
+    s->wpaState    = fWpaState;
+    s->wpaStatus   = fWpaStatus;
+    s->eapolRx     = fEapolRx;
+    s->eapolTx     = fEapolTx;
+    s->keysInstalled = fKeysInstalled ? 1 : 0;
 }
 
 bool RTL8192EE::copyMac(UInt8 out6[6]) {
@@ -3331,10 +3714,10 @@ UInt32 RTL8192EE::outputPacket(mbuf_t m, void *param) {
     // LLC/SNAP + payload. Unassociated traffic is dropped.
     if (!m)
         return kIOReturnOutputDropped;
-    if (!fAssociated || !fEnabled || fDataMode < 2) {
+    if (!fAssociated || !fEnabled || fDataMode < 2 || fWpa2Active) {
         if (!gLoggedDrop) {
             gLoggedDrop = true;
-            IOLog("RTL8192EE: outputPacket: link down or data mode %u, dropping\n",
+            IOLog("RTL8192EE: outputPacket: link down/data mode %u/wpa handshake, dropping\n",
                   fDataMode);
         }
         freePacket(m);
@@ -3364,6 +3747,13 @@ UInt32 RTL8192EE::outputPacket(mbuf_t m, void *param) {
         freePacket(m);
         return kIOReturnOutputDropped;
     }
+    if (fDataMode == 3 && fDataBeInFlight) {
+        fDataTxThrottled++;
+        if (fDataTxThrottled <= 4)
+            IOLog("RTL8192EE: DATA TX throttled (in-flight BE frame)\n");
+        freePacket(m);
+        return kIOReturnOutputDropped;
+    }
     UInt32 plen = (UInt32)mbuf_pkthdr_len(m);
     if (plen == 0)
         plen = (UInt32)mbuf_len(m);
@@ -3374,7 +3764,7 @@ UInt32 RTL8192EE::outputPacket(mbuf_t m, void *param) {
     UInt8 frame[24 + 8 + 1500];
     bzero(frame, 32);
     frame[0] = 0x08;                        // data, ToDS
-    frame[1] = 0x01;
+    frame[1] = (UInt8)(0x01 | (fKeysInstalled ? 0x40 : 0x00)); // ToDS [+Protected]
     memcpy(frame + 4, fConnectBssid, 6);    // addr1: RA = BSSID
     memcpy(frame + 10, fMacAddr.bytes, 6);  // addr2: TA = us
     if (mbuf_copydata(m, 0, 6, frame + 16) != 0 ||          // addr3: DA

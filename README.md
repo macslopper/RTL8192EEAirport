@@ -728,3 +728,173 @@ v0.10.18: fix mode-2 RX delivery (multi-segment mbuf with empty first mbuf).
 - The `maxchunks=1` fix is therefore hardware-proven for real DHCP and
   ICMP data frames in both directions. WPA2 data remains unsupported;
   restore the hotspot to WPA2 after the test.
+
+## v0.11.0 — WPA2-PSK / AES-CCMP supplicant
+
+Scope is deliberately narrow: **WPA2-Personal with AES-CCMP only**.
+WPA3/SAE, WPA2/WPA3 transition requiring PMF, WPA1/TKIP and 802.1X/EAP are
+not supported and are rejected rather than half-installed. The open-network
+path from v0.10.18 remains the fallback and is unchanged.
+
+The kext now does the whole 802.11i station side because macOS sees this
+device as an Ethernet controller and never runs its own Wi-Fi supplicant:
+
+- PBKDF2-HMAC-SHA1(SSID, passphrase) -> PMK (4096 iterations, or a 64-hex PSK)
+- PRF-512(PMK, AP/STA MAC, ANonce/SNonce) -> PTK (KCK/KEK/TK)
+- EAPOL-Key 2/4 and 4/4, including retransmitted message 1 and message 3
+- RFC 3394 AES key unwrap for the GTK; CCMP GTK must be exactly 16 bytes
+- RTL92EE pairwise CAM entry 4 + group CAM entry by GTK key ID, SECCFG, and
+  `RCR_APP_MIC|RCR_APP_ICV` so received MICs stay in the RX buffer
+- hardware CCMP TX/RX through the normal data path
+
+The RSN parser reads the RSN element's little-endian suite counts (EAPOL
+fields remain big-endian). It accepts a CCMP pairwise suite, a PSK AKM, and
+requires a CCMP group cipher.
+
+### Hotspot prerequisites
+
+Use a 2.4 GHz hotspot configured exactly as **WPA2-Personal (WPA2-PSK)** with
+**AES/CCMP**. Prefer disabling WPA3 and PMF/802.11w for this first test; a
+WPA3-only AP has no PSK AKM and is refused. TKIP and WPA1-only are refused.
+The test interface is `en5`; do not touch `en0`/`en1`.
+
+### Stage and load v0.11.1
+
+Live-load only; never use `--persist`, and keep the previous `0.10.18`
+loaded until the new build is signed and reviewed.
+
+```sh
+./build.sh
+# 1. Sign/stage the new version (needs the admin password):
+sudo ./install_test.sh
+# 2. The first staging of a new CFBundleVersion normally returns exit 28.
+#    Reboot once, then:
+sudo ./install_test.sh load
+kextstat | grep RTL8192EE        # must say 0.11.1
+./tools/rtl8192ee-status         # check fwLoaded=1 enabled=1
+```
+
+Do not move or delete `RTL8192EE.kext` after staging: the AuxKC records that
+path. If the status debug block reads `rcr=0xeaeaeaea`/`rfmod=0xeaeaeaea`,
+run `./tools/rtl8192ee-status reinit` before scanning; that is the known
+unclocked-idle state, not a crash. `reinit` clears keys and the link.
+
+### WPA2 test sequence
+
+```sh
+# 0. Optional fresh start; reinit also clears stale WPA state.
+./tools/rtl8192ee-status reinit
+
+# 1. Scan, then connect. Omit the passphrase (or pass "-") so getpass reads
+#    it from the terminal instead of putting it in shell history/argv.
+./tools/rtl8192ee-status scan
+./tools/rtl8192ee-status connect-wpa2 'MyHotspotSSID'
+
+# 2. The connect call blocks while the in-kext supplicant runs. Inspect:
+./tools/rtl8192ee-status conninfo
+./tools/rtl8192ee-status
+# Success: wpaState=3 (Done), keysInstalled=1, eapolRx>=2, eapolTx>=2.
+# Failure: wpaState=4 and a wpaStatus code (see below); the AP is unchanged.
+
+# 3. Only after wpaState=3, bring up the BSD data path manually.
+./tools/rtl8192ee-status setdata 2
+sudo ipconfig set en5 NONE
+sudo ipconfig set en5 DHCP
+ifconfig en5
+ping -c 3 10.26.74.14           # use the DHCP router shown by ifconfig
+```
+
+`connect-wpa2` intentionally forces `dataMode=0` and leaves the BSD link
+down even if a previous session had `dataMode=2`; this prevents unprotected
+frames from leaking during the handshake and keeps the tested order
+`connect-wpa2 -> wpaState=3 -> setdata 2 -> DHCP`.
+
+### WPA state and status codes
+
+`wpaState`: 0 Idle, 1 WaitMsg1, 2 WaitMsg3, 3 Done, 4 Failed.
+
+`wpaStatus` diagnostics:
+
+| code | meaning |
+|------|---------|
+| 0x01 | PMK derivation failed |
+| 0x02 | RSN IE build failed |
+| 0x03 | AP RSN IE has no usable PSK/CCMP |
+| 0x04 | AP group cipher is not CCMP (TKIP unsupported) |
+| 0x05 | selected BSS disappeared from the cache |
+| 0x10 | AP reported an EAPOL error |
+| 0x11 | no PMK when message 1 arrived |
+| 0x12 | SNonce RNG failure |
+| 0x13 | PTK derivation failure |
+| 0x14 | message 2 TX failure |
+| 0x20 | message 3 key data too long |
+| 0x21 | message 3 MIC verification failed |
+| 0x22 | GTK AES unwrap failed |
+| 0x23 | message 4 TX failure |
+| 0x30 | 4-way handshake timed out |
+| 0x31/0x32 | authentication timeout/rejected |
+| 0x33/0x34 | association timeout/rejected |
+
+`eapolRx`/`eapolTx` count received/sent EAPOL-Key frames; both should be at
+least 2 on success (message 1/3 in, message 2/4 out).
+
+### Fallback
+
+If WPA2 bring-up fails, restore the hotspot to None/Open, run
+`./tools/rtl8192ee-status reinit`, then the proven path:
+
+```sh
+./tools/rtl8192ee-status scan
+./tools/rtl8192ee-status connect AndroidAP_3482
+./tools/rtl8192ee-status setdata 2
+sudo ipconfig set en5 NONE && sudo ipconfig set en5 DHCP
+ping -c 3 10.26.74.14
+```
+
+Known v0.11.1 limitations: no WPA3/SAE, TKIP, 802.1X/EAP, PMF/BIP, GTK
+rotation cleanup of older group CAM entries, or reconnection after an AP
+deauthenticates us. GTK rekey is handled for a single new key; a long soak
+across a rotation may require a fresh `connect-wpa2`.
+
+## v0.11.1 — EAPOL MIC length fix (2026-10-25)
+
+The 4-way handshake reached message 2 on the AP but hostapd never emitted
+message 3. The phone's driver log confirmed M2 RX for every retry; the
+failure was in the frame, not delivery or the passphrase (the hidden input
+was verified against the hotspot QR code without printing the secret).
+
+`wpaHmacSha1()` writes a 20-byte digest. `sendEapolKey()` passed
+`eapol + 81` directly as that output, so the final four HMAC bytes
+overwrote the 16-bit Key Data Length (bytes 97–98) and the first two bytes
+of the RSN IE (99–100) *after* the MIC had been computed. Hostapd therefore
+saw a corrupted key-data length/RSN IE and dropped every message 2.
+
+The digest now lands in a local 20-byte buffer and only its first 16 bytes
+are copied into the EAPOL MIC field. This affects message 2/4, message 4/4,
+and group message 2. Rebuild, stage, reboot, and load as above; success is
+`wpaState=3`, `keysInstalled=1`, `eapolRx>=2`, `eapolTx>=2`, followed by
+`setdata 2` and DHCP on `en5`.
+
+## v0.11.5 live validation (2026-10-29)
+
+**Result: WPA2-PSK/CCMP join, DHCP, ICMP and HTTP pass on the loaded 0.11.5
+kext.** This is the Ethernet-mode reference path, not the native Wi-Fi
+path; it stays in place until the native path passes the same tests.
+
+- `kextstat` reports `com.hackintosh.RTL8192EE (0.11.5)` loaded from the
+  AuxKC; `./tools/rtl8192ee-status` reports `fwLoaded=1 enabled=1
+  chip=0x113b`, `connected=1 dataMode=3`.
+- `conninfo`: `wpaState=3`, `keysInstalled=1`, `eapolRx=2 eapolTx=2`,
+  `authStatus=0 assocStatus=0 aid=1`, BSSID `00:00:00:00:00:03`, channel 1.
+- DHCP: `ipconfig getpacket en5` returned a lease for
+  `10.193.111.194/24` (server `10.193.111.112`) for `00:00:00:00:00:01`.
+- ICMP: `ping -c 3 10.193.111.112` -> 3/3, 5.4-18.7 ms.
+- HTTP: `curl http://captive.apple.com/hotspot-detect.html` -> 200 in
+  0.13 s through `en5`.
+- Counters at that moment: `txData=36433 rxData=52614 txThrottled=3013`,
+  `drops=40232` (mostly short control/ACK frames).
+
+Still open: native IO80211 Wi-Fi enumeration, WPA3/SAE, 802.1X,
+PMF, roaming, 802.11n rate adaptation/aggregation and the sustained soak
+listed in the native-path plan. None of those are claimed by this
+validation.

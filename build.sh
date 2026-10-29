@@ -90,6 +90,7 @@ CXXFLAGS=(
 )
 echo "Compiling RTL8192EE.cpp..."
 clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/RTL8192EE.cpp" -o "$BUILD/RTL8192EE.o"
+clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/RTL8192EE_wpa.cpp" -o "$BUILD/RTL8192EE_wpa.o"
 echo "Compiling RTL8192EE_tables.cpp..."
 clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/RTL8192EE_tables.cpp" -o "$BUILD/RTL8192EE_tables.o"
 echo "Compiling RTL8192EEUserClient.cpp..."
@@ -104,7 +105,7 @@ echo "Linking..."
 clang++ -arch x86_64 -bundle -mkernel -fapple-kext -nostdlib \
   -isysroot "$SDKROOT" \
   -Xlinker -kext \
-  "$BUILD/RTL8192EE.o" "$BUILD/RTL8192EE_tables.o" "$BUILD/RTL8192EEUserClient.o" "$BUILD/FirmwareEmbedded.o" "$BUILD/kmod_info.o" \
+  "$BUILD/RTL8192EE.o" "$BUILD/RTL8192EE_wpa.o" "$BUILD/RTL8192EE_tables.o" "$BUILD/RTL8192EEUserClient.o" "$BUILD/FirmwareEmbedded.o" "$BUILD/kmod_info.o" \
   "$SDK_DIR/Library/x86_64/libkmod.a" \
   -o "$KEXT/Contents/MacOS/RTL8192EE"
 

@@ -42,6 +42,7 @@ private:
     IOReturn sendProbe(IOExternalMethodArguments *args);
     IOReturn getScan(IOExternalMethodArguments *args);
     IOReturn connectSsid(IOExternalMethodArguments *args);
+    IOReturn connectSsidWpa2(IOExternalMethodArguments *args);
     IOReturn getConnect(IOExternalMethodArguments *args);
     IOReturn reinit(IOExternalMethodArguments *args);
     IOReturn regIo(IOExternalMethodArguments *args);
@@ -71,6 +72,7 @@ enum {
     kRTL8192EULabArp     = 13,
     kRTL8192EULabDhcp    = 14,
     kRTL8192EULabProbe   = 15,
+    kRTL8192EEUCConnectWpa2 = 16,
 };
 
 #endif /* RTL8192EE_USERCLIENT_H */

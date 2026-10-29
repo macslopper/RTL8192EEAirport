@@ -45,6 +45,12 @@ struct RTL8192EEStatus {
     UInt32 rxData;
     UInt32 dataMode;
     UInt32 dataTxThrottled;   // v0.10.13: mode-2 frames dropped to protect MGNT queue
+    // v0.11.0 WPA2-PSK/CCMP supplicant state.
+    UInt32 wpaState;
+    UInt32 wpaStatus;
+    UInt32 eapolRx;
+    UInt32 eapolTx;
+    UInt32 keysInstalled;
 };
 
 // Passive/active scan cache entry: BSSID + SSID + sightings.
@@ -74,6 +80,18 @@ struct RTL8192EEConnect {
     UInt32 aid;
     UInt32 notForUs;
     UInt32 channel;
+    UInt32 wpaState;
+    UInt32 wpaStatus;
+    UInt32 keysInstalled;
+};
+
+// WPA2 supplicant states exposed through the status tool.
+enum {
+    kRTL8192EEWpaIdle     = 0,
+    kRTL8192EEWpaWaitMsg1 = 1,
+    kRTL8192EEWpaWaitMsg3 = 2,
+    kRTL8192EEWpaDone     = 3,
+    kRTL8192EEWpaFailed   = 4
 };
 
 // Snapshot of live RX-related registers for remote diagnosis.
@@ -155,7 +173,12 @@ private:
     UInt64                    fTxDataPktPhys;
     UInt16                    fTxDataWp;
     UInt16                    fTxDataSeq;
+    // 48-bit CCMP packet number for pairwise TX. mac80211/Linux rtlwifi
+    // requires the driver to supply the 8-byte CCMP header; hardware only
+    // encrypts the payload and appends the MIC.
+    UInt64                    fTxPn;
     UInt32                    fTxDataOk;
+    UInt32                    fTxBeDone;      // BEDOK completions
     UInt32                    fRxData;
     UInt32                    fDataMode;
     bool                      fTxOff;        // RX-only soak: all TX paths refuse
@@ -167,6 +190,7 @@ private:
     UInt32                    fTxMgmtSubmitted;
     UInt32                    fDataTxThrottled; // v0.10.13 mode-2 burst guard
     bool                      fDataTxInFlight;  // v0.10.14: one MGNT data frame
+    bool                      fDataBeInFlight;  // v0.11.3: one BE data frame
     bool                      fAssociated;
     UInt8                     fAssocBssid[6];
     UInt16                    fAssocAid;
@@ -202,6 +226,30 @@ private:
     UInt32                    fBeacons;
     RTL8192EEBss              fBssCache[32];
     UInt32                    fBssCount;
+    // Per-BSS security metadata kept beside the public scan cache. The public
+    // RTL8192EEBss layout stays unchanged so the status tool remains usable.
+    UInt16                    fBssCap[32];
+    UInt8                     fBssRsnLen[32];
+    UInt8                     fBssRsnIe[32][64];
+    // WPA2-PSK/CCMP supplicant state.
+    UInt8                     fPmk[32];
+    bool                      fPmkValid;
+    UInt8                     fAnonce[32];
+    UInt8                     fSnOnce[32];
+    UInt8                     fPtk[48];
+    UInt8                     fGtk[32];
+    UInt8                     fGtkLen;
+    UInt8                     fGtkIndex;
+    UInt64                    fEapolReplay;
+    volatile UInt32           fWpaState;
+    volatile UInt32           fWpaStatus;
+    UInt32                    fEapolRx;
+    UInt32                    fEapolTx;
+    bool                      fKeysInstalled;
+    bool                      fGtkInstalled;
+    bool                      fWpa2Active;
+    UInt8                     fAssocRsnIe[64];
+    UInt8                     fAssocRsnLen;
     UInt8                     fConnectBssid[6];
     UInt32                    fConnectCandidates;
     UInt32                    fConnectSightings;
@@ -334,19 +382,50 @@ private:
     void                  setFwPowerModeActive();
     void                  setFwMediaStatus(bool connected);
     IOReturn              txDataFrame(const UInt8 *frame, UInt32 len);
-    void                  handleDataFrame(const UInt8 *mpdu, UInt32 len);
+    void                  handleDataFrame(const UInt8 *mpdu, UInt32 len,
+                                          bool decrypted, bool icvErr);
     void                  programDescriptorAddresses();
     void                  resetTxRingState();
     void                  maskInterrupts();
     IOReturn              sendProbeRequest();
-    IOReturn              labSendArp(UInt32 targetIp, UInt32 sourceIp, UInt32 qsel);
+    IOReturn              labSendArp(UInt32 targetIp, UInt32 sourceIp, UInt32 qsel,
+                                     UInt32 protect, UInt32 unicast, UInt32 qos,
+                                     UInt32 ring);
     IOReturn              labSendDhcp(UInt32 qsel);
     IOReturn              txMgmtFrame(const UInt8 *frame, UInt32 len, bool unicast);
     IOReturn              txMgmtFrameQ(const UInt8 *frame, UInt32 len, bool unicast,
                                        UInt8 qsel);
     IOReturn              connectSsid(const char *ssid, UInt8 ssidLen,
                                       UInt32 *aidOut);
+    IOReturn              connectSsidWpa2(const char *ssid, UInt8 ssidLen,
+                                          const char *passphrase,
+                                          UInt8 passLen, UInt32 *aidOut);
+    IOReturn              connectSsidInternal(const char *ssid, UInt8 ssidLen,
+                                              const char *passphrase,
+                                              UInt8 passLen, UInt32 *aidOut);
     static void           txDescRMW(volatile UInt32 *d, unsigned idx, UInt32 mask, UInt32 val);
+
+    // WPA2-PSK supplicant (RTL8192EE_wpa.cpp)
+    void                  clearKeys();
+    void                  clearWpaState();
+    void                  enableHwSecurity();
+    void                  camWriteEntry(UInt32 entry, const UInt8 mac[6],
+                                        const UInt8 *key, UInt32 keyLen,
+                                        UInt16 config);
+    void                  installPairwiseKey();
+    void                  installGroupKey();
+    bool                  derivePmk(const char *passphrase, UInt8 passLen,
+                                    const UInt8 *ssid, UInt8 ssidLen);
+    bool                  derivePtk();
+    bool                  verifyEapolMic(const UInt8 *eapol, UInt32 len);
+    bool                  sendEapolKey(UInt16 keyInfo, UInt64 replay,
+                                      const UInt8 *nonce,
+                                      const UInt8 *keyData, UInt16 keyDataLen);
+    bool                  sendEapolFrame(const UInt8 *eapol, UInt32 len);
+    void                  handleEapolFrame(const UInt8 *eapol, UInt32 len);
+    bool                  rsnIeSupportsCcmpPsk(const UInt8 *ie, UInt32 len,
+                                               bool *groupCcmp);
+    UInt32                buildRsnIe(UInt8 *out, UInt32 maxLen);
 
     // Interrupts (registered, masked until enable())
     bool                  createInterruptSource();
@@ -360,7 +439,8 @@ private:
     void                  drainRxForensic(UInt32 idx, UInt32 w0);
     void                  parseRxBuffer(UInt32 idx);
     void                  noteBss(const UInt8 *bssid, const UInt8 *ssid,
-                                  UInt8 ssidLen, UInt32 channel);
+                                  UInt8 ssidLen, UInt32 channel, UInt16 cap,
+                                  const UInt8 *rsnIe, UInt8 rsnLen);
 
     // v0.9.3: hardware lifecycle (quiesce on unload, deterministic re-init)
     void                  hwQuiesce();

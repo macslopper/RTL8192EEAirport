@@ -135,6 +135,22 @@
 #define REG_MAR                     0x0620
 #define REG_DUAL_TSF_RST            0x0553
 
+// WMAC security / CAM (v0.11.0 WPA2)
+#define REG_CAMCMD                  0x0670
+#define REG_CAMWRITE                0x0674
+#define REG_CAMREAD                 0x0678
+#define REG_CAMDBG                  0x067C
+#define REG_SECCFG                  0x0680
+
+#define CAM_VALID                   0x8000
+#define CAM_AES                     0x04
+#define CAM_PAIRWISE_KEY_POSITION   4
+#define TOTAL_CAM_ENTRY             32
+#define SCR_TXENCENABLE             0x04
+#define SCR_RXDECENABLE             0x08
+#define SCR_TXBCUSEDK               0x40
+#define SCR_RXBCUSEDK               0x80
+
 // MCUFWDL bits (from Linux reg.h)
 #define MCUFWDL_EN                  (1U << 0)
 #define MCUFWDL_RDY                 (1U << 1)
@@ -221,6 +237,7 @@ struct RTL8192EEFwHeader {
 #define RTL8192EE_CHANNEL           1
 
 // HIMR/HISR bits (92C-family layout shared by 8192EE)
+#define IMR_BEDOK                   (1U << 4)
 #define IMR_MGNTDOK                 (1U << 6)
 #define IMR_ROK                     (1U << 0)
 #define IMR_RDU                     (1U << 1)
@@ -244,6 +261,12 @@ struct RTL8192EEFwHeader {
 // promiscuous-physical with CRC/ICV filtering, Mgmt+Ctrl+Data frames.
 // No BSSID match (we are not associated).
 #define RCR_ACCEPT_ALL              0x0000380F
+// Retain the CCMP MIC (and WEP/TKIP ICV) at the end of the RX packet.
+// The driver strips the CCMP header/MIC itself, exactly as mac80211 does
+// after RX_FLAG_DECRYPTED. Without APP_MIC the MAC removes the MIC and the
+// RX length would still describe it, corrupting the last payload bytes.
+#define RCR_APP_MIC                 (1U << 30)
+#define RCR_APP_ICV                 (1U << 29)
 
 // EFUSE logical map: 8 bytes per section; MAC is section 26 (offset 0xD0).
 #define RTL8192EE_EFUSE_MAC_OFFSET  0xD0
