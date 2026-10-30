@@ -817,6 +817,25 @@ IO80211WorkQueue *RTL8192EE::getWorkQueue() const {
     return fNativeWorkQueue;
 }
 
+bool RTL8192EE::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
+                            CCPipe **snapshotsPipe) {
+    bool ret = false;
+    if (logPipe) {
+        *logPipe = fNativeLogPipe;
+        ret = true;
+    }
+    if (eventPipe) {
+        *eventPipe = fNativeDataPathPipe;
+        ret = true;
+    }
+    if (snapshotsPipe) {
+        *snapshotsPipe = fNativeSnapshotsPipe;
+        ret = true;
+    }
+    // All three handles are only meaningful once every pipe exists.
+    return ret && fNativeLogPipe && fNativeDataPathPipe && fNativeSnapshotsPipe;
+}
+
 bool RTL8192EE::nativeInitLogs() {
     // IO80211Controller::start() needs both of these before it runs:
     //   getLogger()    -> IO80211ControllerMonitor::initWithControllerAndProvider
@@ -872,6 +891,39 @@ bool RTL8192EE::nativeInitLogs() {
         IOLog("RTL8192EEAirport: CCLogStream create failed\n");
         if (logger)
             logger->release();
+        return false;
+    }
+
+    // Data-path pipe: IO80211Family's corecapture glue asks the controller
+    // for log, event and snapshot pipes through getLogPipes(). The reference
+    // driver publishes all three; a missing event pipe leaves the data-path
+    // traces unattached.
+    CCPipeOptions dataOptions = {};
+    dataOptions.pipe_type = 0;
+    dataOptions.log_data_type = 0;
+    dataOptions.pipe_size = 0x200000;
+    dataOptions.min_log_size_notify = 0xccccc;
+    dataOptions.notify_threshold = 1000;
+    strlcpy(dataOptions.file_name, "AppleBCMWLAN_Datapath",
+            sizeof(dataOptions.file_name));
+    snprintf(dataOptions.name, sizeof(dataOptions.name), "wlan%d", 0);
+    strlcpy(dataOptions.directory_name, "WiFi",
+            sizeof(dataOptions.directory_name));
+    dataOptions.pad9 = (UInt32)(0x202800000ULL >> 32);      /* HIGHER32 */
+    dataOptions.pad10 = (UInt32)(0x202800000ULL & 0xffffffffULL); /* LOWER32 */
+    dataOptions.file_options = 0;
+    dataOptions.log_policy = 0;
+
+    fNativeDataPathPipe = CCPipe::withOwnerNameCapacity(
+        this, "com.macslopper.RTL8192EEAirport", "DatapathEvents",
+        &dataOptions);
+    if (!fNativeDataPathPipe) {
+        IOLog("RTL8192EEAirport: data path pipe create failed\n");
+        return false;
+    }
+    fNativeDataPathPipeStarted = fNativeDataPathPipe->CCPipe::startPipe();
+    if (!fNativeDataPathPipeStarted) {
+        IOLog("RTL8192EEAirport: data path pipe startPipe failed\n");
         return false;
     }
 
@@ -944,7 +996,12 @@ void RTL8192EE::nativeReleaseLogs() {
         fNativeLogPipe->CCPipe::stopPipe();
         fNativeLogPipeStarted = false;
     }
+    if (fNativeDataPathPipeStarted && fNativeDataPathPipe) {
+        fNativeDataPathPipe->CCPipe::stopPipe();
+        fNativeDataPathPipeStarted = false;
+    }
     OSSafeReleaseNULL(fNativeSnapshotsPipe);
+    OSSafeReleaseNULL(fNativeDataPathPipe);
     OSSafeReleaseNULL(fNativeLogPipe);
     OSSafeReleaseNULL(fNativeWorkQueue);
 }

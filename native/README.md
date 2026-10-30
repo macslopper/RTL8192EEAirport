@@ -43,6 +43,14 @@ native start path therefore creates an `IO80211WorkQueue` and a corecapture
 log pipe/stream before `super::start()`, exactly like the reference driver,
 and declares `com.apple.driver.corecapture` in `OSBundleLibraries`.
 
+`start()` also calls `findAndAttachToFaultReporter()`, which panics when
+`getFaultReporterFromDriver()` returns null (`"No ivars->_faultReporter" @
+IO80211Controller.cpp:0xB3D`). The native path builds the same corecapture
+chain as the reference — a `StateSnapshots` pipe, a `CCDataStream`, a
+`CCFaultReporter` on the IO80211 work queue, and
+`IO80211FaultReporter::allocWithParams()` — and returns that object.
+`getLogPipes()` publishes the log, datapath and snapshot pipes.
+
 ## What is implemented
 
 * Controller: `isCommandProhibited`, `handleCardSpecific`, `enableFeature`,
@@ -172,6 +180,12 @@ match `10EC:818B`. It tees the whole run to `build-native/install-native.log`
 and stops with the signature check, `kmutil print-diagnostics`, the
 kernelmanagerd bind report and the `OSBundleRequired` value when
 `kmutil load -p` does not add the bundle to the AuxKC.
+
+After a load, the script waits for a live `IO80211Controller` and, when none
+appears, prints the kernel `IO80211Controller::start()` failure line, the
+IO80211Controller ioreg subtree, the interface list and the last two minutes
+of `airportd` IO80211 logging. `sudo ./install_native.sh diag` prints the same
+evidence read-only, so a boot can be diagnosed without staging anything again.
 
 If staging fails, `kmutil log show` is readable without root and contains the
 real reason. The first assisted attempt failed there with

@@ -488,6 +488,8 @@ public:
     virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
     virtual IO80211WorkQueue *getWorkQueue() const APPLE_KEXT_OVERRIDE;
     virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
+    virtual bool     getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
+                                 CCPipe **snapshotsPipe) APPLE_KEXT_OVERRIDE;
     virtual IONetworkInterface *createInterface() APPLE_KEXT_OVERRIDE;
     virtual bool     configureInterface(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
     virtual IO80211SkywalkInterface *getPrimarySkywalkInterface() APPLE_KEXT_OVERRIDE;
@@ -529,6 +531,8 @@ public:
     CCPipe                    *fNativeLogPipe;
     CCLogStream               *fNativeLogger;
     bool                       fNativeLogPipeStarted;
+    CCPipe                    *fNativeDataPathPipe;
+    bool                       fNativeDataPathPipeStarted;
     CCPipe                    *fNativeSnapshotsPipe;
     CCStream                  *fNativeFaultStream;
     CCFaultReporter           *fNativeCoreFaultReporter;

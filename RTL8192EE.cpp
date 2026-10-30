@@ -61,6 +61,8 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fNativeLogPipe        = nullptr;
     fNativeLogger         = nullptr;
     fNativeLogPipeStarted = false;
+    fNativeDataPathPipe   = nullptr;
+    fNativeDataPathPipeStarted = false;
     fNativeSnapshotsPipe  = nullptr;
     fNativeFaultStream    = nullptr;
     fNativeCoreFaultReporter = nullptr;

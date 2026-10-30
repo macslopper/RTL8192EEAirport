@@ -4,6 +4,7 @@
 #   ./install_native.sh            # build/sign/stage, then load if already staged
 #   ./install_native.sh load       # after reboot: load the staged kext from AuxKC
 #   ./install_native.sh unload     # unload the live kext
+#   ./install_native.sh diag       # read-only: where did start() stop?
 #
 # Same AuxKC rules as install_test.sh:
 #   1. `kmutil load -p` for a new bundle stages it and returns exit 28
@@ -68,10 +69,53 @@ show_state() {
     fi
 }
 
+# IO80211Controller::start() has many early exits; each logs a distinct
+# string. Capture them so one reboot cycle yields a diagnosis instead of a
+# bare "super::start failed".
+START_MARKERS='IO80211Controller::start|createIOReporters|IO80211ControllerMonitor|setupControlPathLogging|setupIoctlAndEventLogging|setupLQMLogging|findAndAttachToFaultReporter|faultReporter|IO80211Controller ivars|fPostOffice|Unable to instantiate|RTL8192EE'
+
+dump_start_diagnostics() {
+    echo "==> kernel messages for the native driver:"
+    dmesg 2>/dev/null | grep -E "$START_MARKERS" | tail -40 | sed 's/^/    /' \
+        || echo "    (dmesg unavailable)"
+    echo "==> IO80211Controller instances:"
+    if ioreg -r -c IO80211Controller -l 2>/dev/null | head -40 | grep -q .; then
+        ioreg -r -c IO80211Controller -l 2>/dev/null |
+            grep -E '^\+-o|IOClass|IOPersonality|CFBundleIdentifier|IO80211|IOInterface' |
+            head -40 | sed 's/^/    /'
+    else
+        echo "    (none: the personality did not match or start() failed)"
+    fi
+    echo "==> interfaces:"
+    ifconfig -l 2>/dev/null | tr ' ' '\n' | sed 's/^/    /'
+    echo "==> airportd log (last 2 minutes):"
+    /usr/bin/log show --last 2m --style compact \
+        --predicate 'process == "airportd" OR eventMessage CONTAINS "IO80211"' \
+        2>/dev/null | grep -E "$START_MARKERS" | tail -30 | sed 's/^/    /' || true
+}
+
+controller_present() {
+    ioreg -r -c IO80211Controller -l 2>/dev/null | grep -q "IO80211"
+}
+
 load_from_auxkc() {
     echo "==> loading from the AuxKC (no second reboot needed)"
     kmutil load -z -v -b "$BUNDLE_ID" || return 1
     kmutil load -z -v -P "$PERSONALITY" -b "$BUNDLE_ID" || true
+    # kextstat lists the bundle even when start() failed, so the useful
+    # signal is a live IO80211Controller object; give the probe/start path a
+    # moment to publish enX before deciding.
+    local i=0
+    while [ $i -lt 10 ]; do
+        [ "$(loaded_version)" = "$VER" ] && controller_present && break
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ "$(loaded_version)" = "$VER" ] && ! controller_present; then
+        echo "==> $BUNDLE_ID $VER is loaded but no IO80211Controller exists"
+        dump_start_diagnostics
+        return 1
+    fi
     return 0
 }
 
@@ -185,7 +229,7 @@ case "${1:-stage}" in
         [ "$aux" = "$VER" ] || \
             die "the AuxKC has $aux, expected $VER; stage the new build and reboot first"
         if ! load_from_auxkc; then
-            die "load from the AuxKC failed; if $VER is new, stage it and reboot first"
+            die "load from the AuxKC failed (see the kernel messages above); if $VER is new, stage it and reboot first"
         fi
         show_state
         ;;
@@ -194,7 +238,14 @@ case "${1:-stage}" in
         kmutil unload -b "$BUNDLE_ID" 2>&1 || true
         kextstat 2>/dev/null | grep "$BUNDLE_ID" || echo "==> unloaded"
         ;;
+    diag)
+        # Read-only evidence dump; run after any reboot to see where start()
+        # stopped without staging anything again.
+        require_root diag
+        show_state
+        dump_start_diagnostics
+        ;;
     *)
-        die "usage: $0 [stage|load|unload]"
+        die "usage: $0 [stage|load|unload|diag]"
         ;;
 esac
