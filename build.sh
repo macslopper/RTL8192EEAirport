@@ -115,6 +115,15 @@ cp "$FW_BIN" "$KEXT/Contents/Resources/rtl8192eefw.bin"
 # NOTE: keep dev ownership here. root:wheel + codesign happens only in
 # install_test.sh (needs your password). Do not sudo-chown during build.
 
+# A library that exports a needed symbol but is absent from
+# OSBundleLibraries makes AuxKC staging fail with "Failed to bind ...".
+if [ -x "$SCRIPT_DIR/tools/check-kext-libs.sh" ]; then
+    "$SCRIPT_DIR/tools/check-kext-libs.sh" "$KEXT" || {
+        echo "error: $KEXT cannot be staged; fix OSBundleLibraries" >&2
+        exit 1
+    }
+fi
+
 echo ""
 echo "Built: $KEXT"
 file "$KEXT/Contents/MacOS/RTL8192EE"

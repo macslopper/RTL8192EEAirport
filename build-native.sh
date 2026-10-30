@@ -131,6 +131,13 @@ clang++ -arch x86_64 -bundle -mkernel -fapple-kext -nostdlib \
 cp "$SCRIPT_DIR/native/Info.plist" "$KEXT/Contents/Info.plist"
 cp "$FW_BIN" "$KEXT/Contents/Resources/rtl8192eefw.bin"
 
+# A library that exports a needed symbol but is absent from
+# OSBundleLibraries makes AuxKC staging fail with "Failed to bind ...".
+"$SCRIPT_DIR/tools/check-kext-libs.sh" "$KEXT" || {
+    echo "error: $KEXT cannot be staged; fix OSBundleLibraries" >&2
+    exit 1
+}
+
 echo ""
 echo "Built: $KEXT"
 file "$KEXT/Contents/MacOS/RTL8192EEAirport"

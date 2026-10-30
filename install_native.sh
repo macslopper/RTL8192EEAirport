@@ -125,6 +125,10 @@ stage_and_load() {
         codesign --verify --deep --strict --verbose=2 "$KEXT" 2>&1 | sed 's/^/    /' >&2
         echo "==> kmutil diagnostics" >&2
         kmutil print-diagnostics -p "$KEXT" 2>&1 | sed 's/^/    /' >&2
+        echo "==> kernelmanagerd bind report" >&2
+        kmutil log show 2>/dev/null |
+            grep -E "Failed to bind|Could not use|Error Domain=KMErrorDomain|specific:" |
+            tail -20 | sed 's/^/    /' >&2
         echo "==> plist" >&2
         /usr/libexec/PlistBuddy -c 'Print :OSBundleRequired' \
             "$KEXT/Contents/Info.plist" 2>&1 | sed 's/^/    OSBundleRequired: /' >&2
