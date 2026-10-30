@@ -158,7 +158,19 @@ sudo ./install_native.sh load     # load from AuxKC
 ```
 
 The script unloads `com.hackintosh.RTL8192EE` first, because both personalities
-match `10EC:818B`. To restore the proven path:
+match `10EC:818B`. It tees the whole run to `build-native/install-native.log`
+and stops with the signature check, `kmutil print-diagnostics`, the
+kernelmanagerd bind report and the `OSBundleRequired` value when
+`kmutil load -p` does not add the bundle to the AuxKC.
+
+If staging fails, `kmutil log show` is readable without root and contains the
+real reason. The first assisted attempt failed there with
+`Failed to bind '__ZN11IOPCIDevice9metaClassE' ... could not find a kext which
+exports this symbol`, because `OSBundleLibraries` omitted
+`com.apple.iokit.IOPCIFamily`; `tools/check-kext-libs.sh <kext>` now checks
+that every library kmutil needs is declared, and both build scripts run it.
+
+To restore the proven path:
 
 ```sh
 sudo kmutil unload -b com.macslopper.RTL8192EEAirport
