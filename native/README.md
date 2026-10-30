@@ -234,7 +234,12 @@ also includes the internet uplink. Record which server was used.
 
 * `./build.sh` and `./build-native.sh` both succeed; no unresolved own-class
   symbols.
-* 0 unresolved symbols relative to IO80211Family 1200.13.1.
+* `kmutil libraries -p` resolves all 875 undefined symbols of the native
+  bundle against the installed boot KC: 213 from IO80211Family 1200.13.1,
+  79 from IOSkywalkFamily, 214 from IONetworkingFamily, 2 from IOPCIFamily,
+  the rest from the KPI libraries. `tools/check-kext-libs.sh` additionally
+  verifies that every one of those libraries is declared in
+  `OSBundleLibraries`, which is what AuxKC collection building needs.
 * No `__cxa_pure_virtual` in the native binary, i.e. every pure virtual of
   `IO80211Controller`/`IO80211InfraInterface`/`IO80211InfraProtocol` has an
   override, so class instantiation cannot fall into a pure-virtual trap.

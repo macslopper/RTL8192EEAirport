@@ -97,6 +97,9 @@ CXXFLAGS=(
   -D__PRIVATE_SPI__
   -DRTL8192EE_NATIVE
   -DRTL8192EE=RTL8192EEAirport
+  # Both personalities ship the same UserClient. Rename it in the native
+  # bundle so the two kexts cannot race to register one OSMetaClass name.
+  -DRTL8192EEUserClient=RTL8192EEAirportUserClient
   -D__IO80211_TARGET=__MAC_11_0
   -fno-exceptions -fno-rtti -fno-common -fno-builtin -fno-stack-protector
   -O2 -std=gnu++14 -Wall -Wextra -Wno-unused-parameter
