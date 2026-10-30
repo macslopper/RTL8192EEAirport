@@ -25,6 +25,8 @@ cd "$(dirname "$0")" || exit 1
 # script cannot show on screen after the fact.
 LOG="$PWD/build-native/install-native.log"
 mkdir -p build-native
+: >> "$LOG" 2>/dev/null || true
+chmod 644 "$LOG" 2>/dev/null || true
 exec > >(tee -a "$LOG") 2>&1
 echo "== $(date '+%Y-%m-%d %H:%M:%S') install_native.sh ${*:-stage} (uid $(id -u)) =="
 
