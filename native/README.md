@@ -122,7 +122,8 @@ fixed several bring-up blockers that would have failed the first live join:
   implemented.
 * **802.11n rate adaptation / A-MPDU**: TX is fixed-rate single-frame on the
   MGNT ring; no rate control or block-ack aggregation yet.
-* **Soak**: no >=30 minute native run has been performed.
+* **Soak**: no >=30 minute native run has been performed; the procedure and
+  pass criteria are in "Data validation" below.
 * The WCL bridge has **never been loaded on hardware**. It compiles, links
   with 0 unresolved IO80211 symbols, and is ABI-consistent, but no live
   scan/join has been observed. Treat it as bring-up code, not a validated
@@ -180,6 +181,48 @@ through the detected BSD interface.
 The first live test should confirm, in order: personality match, `enX`
 creation, airportd `DriverAvailable`, a non-empty scan list, WPA2 join, PTK/GTK
 installation, DHCP, ICMP, HTTP.
+
+## Data validation
+
+Both tools only generate traffic; neither changes configuration, writes to
+the AP, nor reads a passphrase.
+
+```sh
+tools/native-soak.sh --minutes 30            # 30 min, 10 s samples
+tools/native-soak.sh --minutes 2 --interval 5  # quick smoke run
+tools/native-throughput.sh --mode iperf3 --iperf3-host <LAN host>
+tools/native-throughput.sh --mode curl       # no extra software (WAN-limited)
+tools/native-throughput.sh --mode nq         # networkQuality bound to the iface
+```
+
+`native-soak.sh` samples every interval: kernel boot time (panic/reboot),
+`IFF_UP`/`status: active`, the DHCP address, the gateway's ARP entry, ICMP to
+gateway and 1.1.1.1, one HTTP fetch, a coarse throughput sample, and the
+driver's `txData`/`rxData`/`txThrottled`/`drops`/`resyncs`/`rokStalls`
+counters from `tools/rtl8192ee-status`. A run passes only when, for the whole
+duration, the machine never rebooted, the link never dropped, DHCP/ARP/ICMP/
+HTTP never failed, TX and RX kept advancing, and drops/resyncs/stalls and
+`txThrottled` did not grow every sample. Gateway checks are skipped when the
+tested interface is not the default route, so a multi-homed host does not
+produce false failures.
+
+`native-throughput.sh` reports the median of `--runs` measurements against
+`--baseline-mbps` (default 6, the fixed single-frame baseline). A PASS only
+means the number is above the baseline: a LAN `iperf3` server is what
+isolates the 802.11n path, while a WAN/Cloudflare/networkQuality measurement
+also includes the internet uplink. Record which server was used.
+
+## Static evidence collected (no hardware run yet)
+
+* `./build.sh` and `./build-native.sh` both succeed; no unresolved own-class
+  symbols.
+* 0 unresolved symbols relative to IO80211Family 1200.13.1.
+* No `__cxa_pure_virtual` in the native binary, i.e. every pure virtual of
+  `IO80211Controller`/`IO80211InfraInterface`/`IO80211InfraProtocol` has an
+  override, so class instantiation cannot fall into a pure-virtual trap.
+* `plutil -lint` clean; ad-hoc signing only at stage time.
+
+None of this substitutes for the live run; the WCL path is still unvalidated.
 
 ## Licensing
 
