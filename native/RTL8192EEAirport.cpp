@@ -874,22 +874,83 @@ bool RTL8192EE::nativeInitLogs() {
             logger->release();
         return false;
     }
-    IOLog("RTL8192EEAirport: log pipe and IO80211 work queue ready\n");
+
+    // IO80211Controller::findAndAttachToFaultReporter() panics when
+    // getFaultReporterFromDriver() returns null ("No ivars->_faultReporter"
+    // at IO80211Controller.cpp:0xB3D). Build the same corecapture chain as
+    // the reference: a state-snapshot pipe, a CCDataStream on it, a
+    // CCFaultReporter bound to the IO80211 work queue, and the
+    // IO80211FaultReporter wrapper the controller stores.
+    CCPipeOptions snapshotOptions = {};
+    snapshotOptions.pipe_type = 0x200000001;
+    snapshotOptions.log_data_type = 2;
+    strlcpy(snapshotOptions.file_name, "StateSnapshots",
+            sizeof(snapshotOptions.file_name));
+    strlcpy(snapshotOptions.name, "0", sizeof(snapshotOptions.name));
+    strlcpy(snapshotOptions.directory_name, "WiFi",
+            sizeof(snapshotOptions.directory_name));
+    snapshotOptions.pipe_size = 128;
+
+    fNativeSnapshotsPipe = CCPipe::withOwnerNameCapacity(
+        this, "com.macslopper.RTL8192EEAirport", "StateSnapshots",
+        &snapshotOptions);
+    if (!fNativeSnapshotsPipe) {
+        IOLog("RTL8192EEAirport: snapshot pipe create failed\n");
+        return false;
+    }
+    fNativeSnapshotsPipeStarted = fNativeSnapshotsPipe->CCPipe::startPipe();
+    if (!fNativeSnapshotsPipeStarted) {
+        IOLog("RTL8192EEAirport: snapshot pipe startPipe failed\n");
+        return false;
+    }
+
+    CCStreamOptions faultOptions = {};
+    faultOptions.stream_type = 1;
+    faultOptions.console_level = 0xFFFFFFFFFFFFFFFFULL;
+    fNativeFaultStream = CCStream::withPipeAndName(
+        fNativeSnapshotsPipe, "FaultReporter", &faultOptions);
+    CCDataStream *dataStream = OSDynamicCast(CCDataStream, fNativeFaultStream);
+    if (!dataStream) {
+        IOLog("RTL8192EEAirport: fault stream create failed\n");
+        return false;
+    }
+    fNativeCoreFaultReporter = CCFaultReporter::withStreamWorkloop(
+        dataStream, fNativeWorkQueue);
+    if (!fNativeCoreFaultReporter) {
+        IOLog("RTL8192EEAirport: CCFaultReporter create failed\n");
+        return false;
+    }
+    fNativeFaultReporter =
+        IO80211FaultReporter::allocWithParams(fNativeCoreFaultReporter);
+    if (!OSDynamicCast(CommonFaultReporter, fNativeFaultReporter)) {
+        IOLog("RTL8192EEAirport: IO80211FaultReporter create failed\n");
+        return false;
+    }
+
+    IOLog("RTL8192EEAirport: log pipe, fault reporter and IO80211 work queue ready\n");
     return true;
 }
 
 void RTL8192EE::nativeReleaseLogs() {
+    OSSafeReleaseNULL(fNativeFaultReporter);
+    OSSafeReleaseNULL(fNativeCoreFaultReporter);
+    OSSafeReleaseNULL(fNativeFaultStream);
+    OSSafeReleaseNULL(fNativeLogger);
+    if (fNativeSnapshotsPipeStarted && fNativeSnapshotsPipe) {
+        fNativeSnapshotsPipe->CCPipe::stopPipe();
+        fNativeSnapshotsPipeStarted = false;
+    }
     if (fNativeLogPipeStarted && fNativeLogPipe) {
         fNativeLogPipe->CCPipe::stopPipe();
         fNativeLogPipeStarted = false;
     }
-    OSSafeReleaseNULL(fNativeLogger);
+    OSSafeReleaseNULL(fNativeSnapshotsPipe);
     OSSafeReleaseNULL(fNativeLogPipe);
     OSSafeReleaseNULL(fNativeWorkQueue);
 }
 
 CommonFaultReporter *RTL8192EE::getFaultReporterFromDriver() {
-    return nullptr;
+    return fNativeFaultReporter;
 }
 
 IOReturn RTL8192EE::setPowerState(unsigned long powerStateOrdinal,

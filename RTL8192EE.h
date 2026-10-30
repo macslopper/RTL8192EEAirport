@@ -529,6 +529,11 @@ public:
     CCPipe                    *fNativeLogPipe;
     CCLogStream               *fNativeLogger;
     bool                       fNativeLogPipeStarted;
+    CCPipe                    *fNativeSnapshotsPipe;
+    CCStream                  *fNativeFaultStream;
+    CCFaultReporter           *fNativeCoreFaultReporter;
+    IO80211FaultReporter      *fNativeFaultReporter;
+    bool                       fNativeSnapshotsPipeStarted;
     bool                       fNativePower;
 
     // Native station state (no in-kext supplicant: macOS owns 802.11i).

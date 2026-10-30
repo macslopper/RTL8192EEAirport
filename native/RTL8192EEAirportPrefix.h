@@ -26,6 +26,7 @@
 #include <Airport/apple_private_spi.h>
 
 #include <Airport/CCLogStream.h>
+#include <Airport/macOS26/FaultReporter.h>
 #include <Airport/macOS26/IO80211SkywalkInterface.h>
 #include <Airport/macOS26/IO80211InfraInterface.h>
 #include <Airport/macOS26/IO80211ControllerV2.h>
