@@ -21,6 +21,13 @@
 set -u
 cd "$(dirname "$0")" || exit 1
 
+# Keep a full transcript: AuxKC staging failures are the one thing this
+# script cannot show on screen after the fact.
+LOG="$PWD/build-native/install-native.log"
+mkdir -p build-native
+exec > >(tee -a "$LOG") 2>&1
+echo "== $(date '+%Y-%m-%d %H:%M:%S') install_native.sh ${*:-stage} (uid $(id -u)) =="
+
 BUNDLE_ID="com.macslopper.RTL8192EEAirport"
 PERSONALITY="RTL8192EEAirport"
 ETHERNET_ID="com.hackintosh.RTL8192EE"
@@ -105,16 +112,23 @@ stage_and_load() {
     fi
 
     echo "==> staging into the auxiliary kernel collection"
-    echo "    (a new version returns exit 28: 'requires a reboot'; that is expected)"
+    echo "    (a new version may return exit 28: 'requires a reboot'; that is expected)"
     kmutil load -z -v -p "$KEXT" 2>&1
     rc=$?
     echo "    kmutil load -p exit=$rc"
 
-    if [ "$(aux_version)" = "$VER" ]; then
-        echo "==> $BUNDLE_ID $VER is present in $AUXKC"
-    else
-        echo "warning: $BUNDLE_ID $VER was not found in $AUXKC" >&2
+    if [ "$(aux_version)" != "$VER" ]; then
+        echo "error: $BUNDLE_ID $VER was not added to $AUXKC" >&2
+        echo "==> signature check" >&2
+        codesign --verify --deep --strict --verbose=2 "$KEXT" 2>&1 | sed 's/^/    /' >&2
+        echo "==> kmutil diagnostics" >&2
+        kmutil print-diagnostics -p "$KEXT" 2>&1 | sed 's/^/    /' >&2
+        echo "==> plist" >&2
+        /usr/libexec/PlistBuddy -c 'Print :OSBundleRequired' \
+            "$KEXT/Contents/Info.plist" 2>&1 | sed 's/^/    OSBundleRequired: /' >&2
+        die "AuxKC staging failed (kmutil exit $rc); full log: $LOG"
     fi
+    echo "==> $BUNDLE_ID $VER is present in $AUXKC"
 
     if load_from_auxkc && [ "$(loaded_version)" = "$VER" ]; then
         show_state
