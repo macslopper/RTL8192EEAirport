@@ -490,6 +490,7 @@ public:
     virtual IONetworkInterface *createInterface() APPLE_KEXT_OVERRIDE;
     virtual bool     configureInterface(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
     virtual IO80211SkywalkInterface *getPrimarySkywalkInterface() APPLE_KEXT_OVERRIDE;
+    IOCommandGate *  getNativeGate() const { return fNativeGate; }
 
     // Native request helpers (RTL8192EEAirport.cpp).
     bool             nativeAttachSkywalk();
@@ -520,6 +521,7 @@ public:
 
     RTL8192EEAirportInterface *fAirIf;
     IOEthernetInterface       *fEthIf;
+    IOCommandGate             *fNativeGate;
     bool                       fNativePower;
 
     // Native station state (no in-kext supplicant: macOS owns 802.11i).

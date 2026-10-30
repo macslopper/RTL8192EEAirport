@@ -105,8 +105,10 @@ IOReturn RTL8192EEAirportEthInterface::attachToDataLinkLayer(
 
     // prepareBSDInterface() must run while the driver's command gate is
     // held, but not on the workloop thread (upstream checks exactly that).
-    IOCommandGate *gate = getController() ? getController()->getCommandGate()
-                                          : nullptr;
+    RTL8192EE *rtl = OSDynamicCast(RTL8192EE, getController());
+    IOCommandGate *gate = rtl ? rtl->getNativeGate() : nullptr;
+    if (!gate && getController())
+        gate = getController()->getCommandGate();
     IOReturn prep = gate
         ? gate->runAction(prepareBSDAction, this, nullptr, nullptr, nullptr)
         : fSkywalk->prepareBSDInterface(getIfnet(), 0);
@@ -983,6 +985,12 @@ bool RTL8192EE::nativeAttachSkywalk() {
 }
 
 void RTL8192EE::nativeDetachSkywalk() {
+    if (fNativeGate) {
+        if (IO80211WorkQueue *wq = getWorkQueue())
+            wq->removeEventSource(fNativeGate);
+        fNativeGate->release();
+        fNativeGate = nullptr;
+    }
     if (fBeaconTimer) {
         fBeaconTimer->cancelTimeout();
         if (fWorkLoop)
@@ -1102,7 +1110,8 @@ void RTL8192EE::nativeLinkUp(bool up) {
 
     // ifnet flags and the AP address are updated under the driver gate, as
     // the upstream driver does.
-    if (IOCommandGate *gate = getCommandGate()) {
+    IOCommandGate *gate = fNativeGate ? fNativeGate : getCommandGate();
+    if (gate) {
         gate->runAction(nativeLinkStateAction,
                         (void *)(uintptr_t)(up ? 1 : 0),
                         nullptr, nullptr, nullptr);

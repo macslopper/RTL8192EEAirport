@@ -104,6 +104,10 @@ fixed several bring-up blockers that would have failed the first live join:
   instead of always selecting the loudest BSSID with the same SSID.
 * **Detach order**: the BSD interface is detached before the skywalk object
   it reports from `getProvider()`, avoiding a use-after-free.
+* **WCL gate placement**: a private `IOCommandGate` is added to
+  IO80211Controller's work queue for `prepareBSDInterface()` and link-state
+  updates, matching the upstream driver instead of using the data-path
+  workloop gate.
 
 ## Known gaps (not claimed working)
 
@@ -157,6 +161,8 @@ sudo ./install_test.sh load
 ## Diagnostics
 
 ```sh
+tools/native-validate.sh          # read-only snapshot + PASS/FAIL checklist
+tools/native-validate.sh --data   # add gateway/ICMP/HTTP through the interface
 kextstat | grep -i rtl8192ee
 log show --last 2m --predicate 'process == "kernel"' | grep RTL8192EEAirport
 /usr/sbin/networksetup -listallhardwareports
@@ -167,6 +173,9 @@ tools/rtl8192ee-status          # read-only status; matches either personality
 `tools/rtl8192ee-status` falls back to `RTL8192EEAirport` when the Ethernet
 personality is not loaded. Use only its read-only selectors while airportd
 owns the interface; `sweep`/`connect`/`setdata` belong to the lab path.
+`tools/native-validate.sh` never changes configuration and never reads a
+passphrase; `--data` only pings the gateway/1.1.1.1 and fetches one HTTP URL
+through the detected BSD interface.
 
 The first live test should confirm, in order: personality match, `enX`
 creation, airportd `DriverAvailable`, a non-empty scan list, WPA2 join, PTK/GTK

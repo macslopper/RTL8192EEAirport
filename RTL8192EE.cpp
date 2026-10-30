@@ -203,12 +203,32 @@ bool RTL8192EE::start(IOService *provider) {
 #ifdef RTL8192EE_NATIVE
     fAirIf = nullptr;
     fEthIf = nullptr;
+    fNativeGate = nullptr;
     fNativePower = false;
     fWclBssInfoLen = 0;
     fBeaconTimer = nullptr;
     fApBeacons = 0;
     fLastApBeacons = 0;
     fBeaconIdle = 0;
+    // WCL gate operations (prepareBSDInterface and link-state updates) must
+    // run while IO80211Controller's own work queue gate is held. The
+    // upstream driver keeps a private IOCommandGate on that work queue; do
+    // the same instead of relying on IONetworkController's gate, which lives
+    // on our separate data-path workloop.
+    if (IO80211WorkQueue *wq = getWorkQueue()) {
+        fNativeGate = IOCommandGate::commandGate(this);
+        if (fNativeGate) {
+            if (wq->addEventSource(fNativeGate) == kIOReturnSuccess) {
+                fNativeGate->enable();
+                IOLog("RTL8192EEAirport: native gate on IO80211 work queue\n");
+            } else {
+                fNativeGate->release();
+                fNativeGate = nullptr;
+            }
+        }
+    }
+    if (!fNativeGate)
+        IOLog("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
     if (!nativeAttachSkywalk()) {
         IOLog("RTL8192EE: nativeAttachSkywalk failed\n");
         goto fail;
@@ -230,6 +250,11 @@ bool RTL8192EE::start(IOService *provider) {
     return true;
 
 fail:
+#ifdef RTL8192EE_NATIVE
+    // Releases the WCL gate and anything nativeAttachSkywalk() already
+    // attached; safe while every member is still null.
+    nativeDetachSkywalk();
+#endif
     destroyInterruptSource();
     freeDmaRings();
     pciRelease();
