@@ -121,7 +121,13 @@ fixed several bring-up blockers that would have failed the first live join:
   stubs. airportd may keep the link up without them, but they are not
   implemented.
 * **802.11n rate adaptation / A-MPDU**: TX is fixed-rate single-frame on the
-  MGNT ring; no rate control or block-ack aggregation yet.
+  MGNT ring; no rate control or block-ack aggregation yet. `nativeLinkUp()`
+  therefore publishes a 144 Mbps medium for the UI, which is a placeholder,
+  not a measured rate.
+* **Scan RSSI is a placeholder**: scan results report -55 dBm/-95 dBm noise
+  because the RX path does not decode per-frame PHY status yet. airportd can
+  still rank and join, but signal bars and RSSI-based roaming decisions are
+  not meaningful until the RX descriptor's PHY-status fields are decoded.
 * **Soak**: no >=30 minute native run has been performed; the procedure and
   pass criteria are in "Data validation" below.
 * The WCL bridge has **never been loaded on hardware**. It compiles, links
