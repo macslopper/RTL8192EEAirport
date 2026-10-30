@@ -12,6 +12,7 @@
 #include "native/RTL8192EEAirportPrefix.h"
 #define RTL8192EE_BASE IO80211Controller
 class RTL8192EEAirportInterface;
+class IOTimerEventSource;
 #else
 #define RTL8192EE_BASE IOEthernetController
 #endif
@@ -508,6 +509,7 @@ public:
                                    const UInt8 *bssid, UInt32 channel,
                                    const UInt8 *rsnIe, UInt32 rsnLen);
     void             nativeWclScanComplete();
+    void             beaconWatchdog();
     void             nativeWclJoinComplete(bool ok, UInt16 reason);
     void             nativePostDriverAvailable(bool ready);
     static void      nativeWclScanThread(void *arg);
@@ -541,6 +543,10 @@ public:
     bool                       fNativePmkJoin;
     UInt8                      fWclBssInfo[0x844];
     UInt32                     fWclBssInfoLen;
+    IOTimerEventSource        *fBeaconTimer;
+    UInt32                     fApBeacons;
+    UInt32                     fLastApBeacons;
+    UInt32                     fBeaconIdle;
 
     friend class RTL8192EEAirportInterface;
 #endif

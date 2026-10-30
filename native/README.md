@@ -53,7 +53,19 @@ symbols — that is why the `macOS26` set is used. Do not mix the two sets.
 * Leave/abort: `setWCL_LEAVE_NETWORK`, `setWCL_SCAN_ABORT`,
   `setWCL_JOIN_ABORT`, `setWCL_LINK_UP_DONE`.
 * Driver availability handshake: `ResetInterface` (49) and
-  `DriverAvailable` (55) on interface enable.
+  `DriverAvailable` (55) on interface enable and after wake.
+* BSD attach: Wi-Fi subtype 3, `prepareBSDInterface`, `deferBSDAttach`,
+  registration-info expansion slots, and the `getProvider` override that
+  keeps SkywalkFamily from casting the Ethernet wrapper (mirrors the upstream
+  attach sequence).
+* Post-join reporting: `getWCL_BSS_INFO` returns the joined BSS metadata plus
+  its RSN IE; `getWCL_EXTENDED_BSS_INFO` returns a zeroed rate block instead
+  of an error, so WCL does not tear the link down after link-up.
+* Sleep/wake: `setPowerState` quiesces the MAC on sleep and re-runs
+  `reinitHardware()` + `DriverAvailable` on wake.
+* Reconnect: a 2 s watchdog watches beacons from the joined BSSID; after
+  ~12 s of silence it clears keys and reports link down, so airportd
+  rescans/re-joins (covers AP reboot with a new BSSID/channel).
 * Data path: the BSD interface is the same `IOEthernetInterface`-based wrapper
   used by the validated path; RX/TX continue through `RTL8192EE.cpp`.
 
@@ -63,9 +75,9 @@ symbols — that is why the `macOS26` set is used. Do not mix the two sets.
   other than open or WPA2-PSK/CCMP with a 32-byte PMK. Enterprise needs a
   802.1X supplicant and SAE needs the SAE state machine; neither exists yet.
 * **Roaming**: no `setWCL_REASSOC`/roam handling; only a fresh join.
-* **Background scan / LQM**: `setWCL_CONFIG_BGSCAN` and LQM updates are
-  stubs. airportd may keep the link up without them, but they are not
-  implemented.
+* **Background scan / LQM**: `setWCL_CONFIG_BGSCAN`, `getWCL_CHANNELS_INFO`
+  and LQM updates are stubs. airportd may keep the link up without them, but
+  they are not implemented.
 * **Scan result IEs**: scan results carry no IE blob yet (`ieLength = 0`), so
   the Wi-Fi UI may show less detail (security/RSN) until IE passthrough from
   the beacon cache is added.
@@ -110,7 +122,12 @@ kextstat | grep -i rtl8192ee
 log show --last 2m --predicate 'process == "kernel"' | grep RTL8192EEAirport
 /usr/sbin/networksetup -listallhardwareports
 ioreg -r -c IO80211Controller -l | grep -i -E 'IOClass|BSD Name'
+tools/rtl8192ee-status          # read-only status; matches either personality
 ```
+
+`tools/rtl8192ee-status` falls back to `RTL8192EEAirport` when the Ethernet
+personality is not loaded. Use only its read-only selectors while airportd
+owns the interface; `sweep`/`connect`/`setdata` belong to the lab path.
 
 The first live test should confirm, in order: personality match, `enX`
 creation, airportd `DriverAvailable`, a non-empty scan list, WPA2 join, PTK/GTK

@@ -205,6 +205,10 @@ bool RTL8192EE::start(IOService *provider) {
     fEthIf = nullptr;
     fNativePower = false;
     fWclBssInfoLen = 0;
+    fBeaconTimer = nullptr;
+    fApBeacons = 0;
+    fLastApBeacons = 0;
+    fBeaconIdle = 0;
     if (!nativeAttachSkywalk()) {
         IOLog("RTL8192EE: nativeAttachSkywalk failed\n");
         goto fail;
@@ -3454,8 +3458,13 @@ void RTL8192EE::parseRxBuffer(UInt32 idx) {
     if (type == 0 && (subtype == 8 || subtype == 5)) {
         // Beacon (8) and probe response (5): 24B header (BSSID = addr3 at
         // +16) + 12B fixed params, then IEs starting with the SSID.
-        if (subtype == 8)
+        if (subtype == 8) {
             fBeacons++;
+#ifdef RTL8192EE_NATIVE
+            if (len >= 22 && memcmp(mpdu + 16, fAssocBssid, 6) == 0)
+                fApBeacons++;
+#endif
+        }
         char ssid[33];
         UInt8 ssidLen = 0;
         UInt8 rsnIe[64];

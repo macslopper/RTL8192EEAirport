@@ -20,6 +20,7 @@
 
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOOutputQueue.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <kern/thread.h>
 #include <string.h>
 
@@ -891,10 +892,35 @@ bool RTL8192EE::nativeAttachSkywalk() {
     if (fNetIf)
         fNetIf->registerService();
     setLinkStatus(kIONetworkLinkValid);
+
+    // Beacon-loss watchdog: airportd only re-joins after the link is
+    // reported down. A rebooted AP (new BSSID/channel) otherwise leaves the
+    // UI "connected" on a dead link forever.
+    fBeaconTimer = IOTimerEventSource::timerEventSource(
+        this,
+        OSMemberFunctionCast(IOTimerEventSource::Action, this,
+                             &RTL8192EE::beaconWatchdog));
+    if (fBeaconTimer && fWorkLoop &&
+        fWorkLoop->addEventSource(fBeaconTimer) == kIOReturnSuccess) {
+        fBeaconTimer->setTimeoutMS(2000);
+    } else {
+        IOLog("RTL8192EEAirport: beacon watchdog unavailable\n");
+        if (fBeaconTimer) {
+            fBeaconTimer->release();
+            fBeaconTimer = nullptr;
+        }
+    }
     return true;
 }
 
 void RTL8192EE::nativeDetachSkywalk() {
+    if (fBeaconTimer) {
+        fBeaconTimer->cancelTimeout();
+        if (fWorkLoop)
+            fWorkLoop->removeEventSource(fBeaconTimer);
+        fBeaconTimer->release();
+        fBeaconTimer = nullptr;
+    }
     if (fAirIf) {
         fAirIf->detach(this);
         fAirIf->release();
@@ -966,12 +992,46 @@ void RTL8192EE::nativeAssocDone(bool ok) {
 
 void RTL8192EE::nativeLinkUp(bool up) {
     fNativeLinkUp = up;
-    if (fAirIf)
+    if (fAirIf) {
+        if (up) {
+            ether_addr ea;
+            memcpy(ea.octet, fNativeBssid, 6);
+            fAirIf->setCurrentApAddress(&ea);
+        } else {
+            fAirIf->setCurrentApAddress(nullptr);
+        }
         fAirIf->setLinkState(up ? kIO80211NetworkLinkUp :
                                   kIO80211NetworkLinkDown, 0, false, 0, 0);
+    }
     if (fNetIf)
         setLinkStatus(up ? kIONetworkLinkActive : kIONetworkLinkValid,
                       nullptr, up ? 144000000ULL : 0);
+}
+
+void RTL8192EE::beaconWatchdog() {
+    if (fNativeAssociated) {
+        if (fApBeacons != fLastApBeacons) {
+            fLastApBeacons = fApBeacons;
+            fBeaconIdle = 0;
+        } else if (++fBeaconIdle >= 6) {
+            // ~12 s without a beacon from the AP we joined. Declare the
+            // link down so airportd rescans and re-associates; a rebooted
+            // AP usually comes back on a different BSSID/channel.
+            IOLog("RTL8192EEAirport: beacon loss, reporting link down\n");
+            fBeaconIdle = 0;
+            fNativeAssociated = false;
+            fNativeKeyInstalled = false;
+            fAssociated = false;
+            fWpa2Active = false;
+            clearKeys();
+            nativeLinkUp(false);
+        }
+    } else {
+        fLastApBeacons = fApBeacons;
+        fBeaconIdle = 0;
+    }
+    if (fBeaconTimer)
+        fBeaconTimer->setTimeoutMS(2000);
 }
 
 bool RTL8192EE::nativeJoin(const UInt8 *ssid, UInt8 ssidLen,
@@ -1449,6 +1509,8 @@ void RTL8192EE::nativeWclJoinComplete(bool ok, UInt16 reason) {
     if (ok) {
         fNativeAssociated = true;
         fNativeKeyInstalled = fKeysInstalled;
+        fLastApBeacons = fApBeacons;
+        fBeaconIdle = 0;
 
         // Cache the associated BSS in the native beacon format. airportd
         // calls getWCL_BSS_INFO() to populate the current-network UI and

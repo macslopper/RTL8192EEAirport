@@ -108,7 +108,16 @@ int main(int argc, char **argv) {
     io_service_t svc = IOIteratorNext(it);
     IOObjectRelease(it);
     if (svc == IO_OBJECT_NULL) {
-        printf("no RTL8192EE service (driver not attached)\n");
+        // Native IO80211 personality renames the class.
+        kr = IOServiceGetMatchingServices(kIOMainPortDefault,
+            IOServiceMatching("RTL8192EEAirport"), &it);
+        if (kr == KERN_SUCCESS) {
+            svc = IOIteratorNext(it);
+            IOObjectRelease(it);
+        }
+    }
+    if (svc == IO_OBJECT_NULL) {
+        printf("no RTL8192EE/RTL8192EEAirport service (driver not attached)\n");
         return 1;
     }
     io_connect_t conn = IO_OBJECT_NULL;
