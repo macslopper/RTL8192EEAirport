@@ -20,8 +20,11 @@
 
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOOutputQueue.h>
+#include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
+#include <net/if.h>
 #include <string.h>
 
 // ---------------------------------------------------------------------------
@@ -44,6 +47,10 @@ public:
     virtual void detachFromDataLinkLayer(IOOptionBits options,
                                          void *parameter) APPLE_KEXT_OVERRIDE;
     virtual IOService *getProvider() const APPLE_KEXT_OVERRIDE;
+    virtual bool setLinkState(IO80211LinkState state);
+
+    static IOReturn prepareBSDAction(OSObject *owner, void *arg0,
+                                     void *arg1, void *arg2, void *arg3);
 
     IO80211SkywalkInterface *fSkywalk;
     bool fIsAttach;
@@ -64,8 +71,10 @@ IOReturn RTL8192EEAirportEthInterface::attachToDataLinkLayer(
         IOOptionBits options, void *parameter) {
     // Subtype 3 is the native Wi-Fi/airport subtype. Without it the BSD
     // interface looks like generic Ethernet to System Settings.
-    if (!setInterfaceSubType(3))
+    if (!setInterfaceSubType(3)) {
         IOLog("RTL8192EEAirport: setInterfaceSubType(3) failed\n");
+        return kIOReturnNotReady;
+    }
 
     IOReturn ret = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
     if (ret != kIOReturnSuccess) {
@@ -94,7 +103,13 @@ IOReturn RTL8192EEAirportEthInterface::attachToDataLinkLayer(
     if (eth && eth->getHardwareAddress(&addr) == kIOReturnSuccess)
         setProperty(kIOMACAddress, &addr, kIOEthernetAddressSize);
 
-    IOReturn prep = fSkywalk->prepareBSDInterface(getIfnet(), 0);
+    // prepareBSDInterface() must run while the driver's command gate is
+    // held, but not on the workloop thread (upstream checks exactly that).
+    IOCommandGate *gate = getController() ? getController()->getCommandGate()
+                                          : nullptr;
+    IOReturn prep = gate
+        ? gate->runAction(prepareBSDAction, this, nullptr, nullptr, nullptr)
+        : fSkywalk->prepareBSDInterface(getIfnet(), 0);
     if (prep != kIOReturnSuccess) {
         IOLog("RTL8192EEAirport: prepareBSDInterface failed 0x%x\n", prep);
         IOEthernetInterface::detachFromDataLinkLayer(options, parameter);
@@ -117,6 +132,28 @@ IOService *RTL8192EEAirportEthInterface::getProvider() const {
     // SkywalkFamily casts the provider to IOSkywalkNetworkInterface during
     // detach; report the skywalk object once the BSD link is attached.
     return fIsAttach ? fSkywalk : IOEthernetInterface::getProvider();
+}
+
+IOReturn RTL8192EEAirportEthInterface::prepareBSDAction(
+        OSObject *, void *arg0, void *, void *, void *) {
+    RTL8192EEAirportEthInterface *self =
+        static_cast<RTL8192EEAirportEthInterface *>(arg0);
+    if (!self || !self->fSkywalk || !self->getIfnet())
+        return kIOReturnNotReady;
+    return self->fSkywalk->prepareBSDInterface(self->getIfnet(), 0);
+}
+
+bool RTL8192EEAirportEthInterface::setLinkState(IO80211LinkState state) {
+    ifnet_t ifp = getIfnet();
+    if (!ifp)
+        return false;
+    if (state == kIO80211NetworkLinkUp) {
+        ifnet_set_flags(ifp, ifnet_flags(ifp) | (IFF_UP | IFF_RUNNING),
+                        (IFF_UP | IFF_RUNNING));
+    } else {
+        ifnet_set_flags(ifp, ifnet_flags(ifp) & ~(IFF_UP | IFF_RUNNING), 0);
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -406,6 +443,28 @@ IOReturn RTL8192EEAirportInterface::getHW_ADDR(
     return kIOReturnUnsupported;
 }
 
+IOReturn RTL8192EEAirportInterface::enable(unsigned int) {
+    if (!instance)
+        return kIOReturnNotReady;
+    // airportd brings the interface up before its first scan. Run the same
+    // hardware/output-queue enable as the Ethernet path so fEnabled, the
+    // output queue and the RX filter are ready.
+    instance->fNativePower = true;
+    if (instance->fNetIf)
+        instance->enable(instance->fNetIf);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::disable(unsigned int) {
+    if (!instance)
+        return kIOReturnNotReady;
+    instance->fNativePower = false;
+    if (instance->fNetIf)
+        instance->disable(instance->fNetIf);
+    instance->nativeLinkUp(false);
+    return kIOReturnSuccess;
+}
+
 SInt32 RTL8192EEAirportInterface::setInterfaceEnable(bool enable) {
     if (!instance)
         return kIOReturnNotReady;
@@ -589,6 +648,10 @@ IOReturn RTL8192EEAirportInterface::setDISASSOCIATE(
     fVoluntaryDisconnect = true;
     instance->fNativeAssociated = false;
     instance->fNativeKeyInstalled = false;
+    instance->fAssociated = false;
+    instance->fDataMode = 0;
+    instance->fWpa2Active = false;
+    instance->clearKeys();
     instance->nativeLinkUp(false);
     return kIOReturnSuccess;
 }
@@ -599,6 +662,10 @@ IOReturn RTL8192EEAirportInterface::setDEAUTH(apple80211_deauth_data *dd) {
         return kIOReturnBadArgument;
     instance->fNativeAssociated = false;
     instance->fNativeKeyInstalled = false;
+    instance->fAssociated = false;
+    instance->fDataMode = 0;
+    instance->fWpa2Active = false;
+    instance->clearKeys();
     instance->nativeLinkUp(false);
     return kIOReturnSuccess;
 }
@@ -847,8 +914,10 @@ bool RTL8192EE::nativeAttachSkywalk() {
             dict->release();
     }
 
-    /* Creates the BSD-facing IOEthernetInterface through createInterface(). */
-    if (!IONetworkController::attachInterface(&fNetIf, true)) {
+    /* Creates the BSD-facing IOEthernetInterface through createInterface().
+       Register it only after the skywalk start(), like the reference: the
+       deferred attach then has valid registration info to hand to BSD. */
+    if (!IONetworkController::attachInterface(&fNetIf, false)) {
         IOLog("RTL8192EEAirport: BSD attachInterface failed\n");
         return false;
     }
@@ -921,17 +990,19 @@ void RTL8192EE::nativeDetachSkywalk() {
         fBeaconTimer->release();
         fBeaconTimer = nullptr;
     }
-    if (fAirIf) {
-        fAirIf->detach(this);
-        fAirIf->release();
-        fAirIf = nullptr;
-    }
+    // The BSD interface's getProvider() returns the skywalk object while
+    // attached, so detach BSD first and only then release the skywalk.
     if (fNetIf) {
         IONetworkController::detachInterface(fNetIf, true);
         fNetIf->release();
         fNetIf = nullptr;
     }
     fEthIf = nullptr;
+    if (fAirIf) {
+        fAirIf->detach(this);
+        fAirIf->release();
+        fAirIf = nullptr;
+    }
 }
 
 IOReturn RTL8192EE::nativeSetKey(const UInt8 *key, UInt32 keyLen,
@@ -990,22 +1061,64 @@ void RTL8192EE::nativeAssocDone(bool ok) {
     }
 }
 
-void RTL8192EE::nativeLinkUp(bool up) {
-    fNativeLinkUp = up;
-    if (fAirIf) {
-        if (up) {
-            ether_addr ea;
-            memcpy(ea.octet, fNativeBssid, 6);
-            fAirIf->setCurrentApAddress(&ea);
-        } else {
-            fAirIf->setCurrentApAddress(nullptr);
-        }
-        fAirIf->setLinkState(up ? kIO80211NetworkLinkUp :
-                                  kIO80211NetworkLinkDown, 0, false, 0, 0);
+static IOReturn nativeLinkStateAction(OSObject *owner, void *arg0,
+                                      void *, void *, void *) {
+    RTL8192EE *self = OSDynamicCast(RTL8192EE, owner);
+    if (!self || !self->fAirIf)
+        return kIOReturnNotReady;
+    bool up = (uintptr_t)arg0 != 0;
+    RTL8192EEAirportEthInterface *eth =
+        OSDynamicCast(RTL8192EEAirportEthInterface, self->fEthIf);
+    if (eth)
+        eth->setLinkState(up ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown);
+    if (up) {
+        ether_addr ea;
+        memcpy(ea.octet, self->fNativeBssid, 6);
+        self->fAirIf->setCurrentApAddress(&ea);
+    } else {
+        self->fAirIf->setCurrentApAddress(nullptr);
     }
-    if (fNetIf)
-        setLinkStatus(up ? kIONetworkLinkActive : kIONetworkLinkValid,
-                      nullptr, up ? 144000000ULL : 0);
+    self->fAirIf->setRunningState(up);
+    return kIOReturnSuccess;
+}
+
+void RTL8192EE::nativeLinkUp(bool up) {
+    bool wasUp = fNativeLinkUp;
+    fNativeLinkUp = up;
+    if (!fAirIf)
+        return;
+
+    // The BSD interface owns a dedicated output thread on macOS 26; it must
+    // be started before the interface is marked running or queued DHCP/ARP
+    // frames never reach outputPacket().
+    if (fEthIf) {
+        if (up) {
+            fEthIf->startOutputThread();
+        } else {
+            fEthIf->stopOutputThread();
+            fEthIf->flushOutputQueue();
+        }
+    }
+
+    // ifnet flags and the AP address are updated under the driver gate, as
+    // the upstream driver does.
+    if (IOCommandGate *gate = getCommandGate()) {
+        gate->runAction(nativeLinkStateAction,
+                        (void *)(uintptr_t)(up ? 1 : 0),
+                        nullptr, nullptr, nullptr);
+    } else {
+        nativeLinkStateAction(this, (void *)(uintptr_t)(up ? 1 : 0),
+                              nullptr, nullptr, nullptr);
+    }
+
+    if (!up && wasUp)
+        nativePostLinkEvent(false, 255);
+
+    if (up)
+        setLinkStatus(kIONetworkLinkActive | kIONetworkLinkValid, nullptr,
+                      144000000ULL);
+    else
+        setLinkStatus(kIONetworkLinkValid, nullptr, 0);
 }
 
 void RTL8192EE::beaconWatchdog() {
@@ -1192,6 +1305,49 @@ struct WclDriverAvailability {
     uint8_t  reserved2[0xf8 - 24];
 } __attribute__((packed));
 
+// apple80211ChannelInfo: 400 packed 8-byte entries, then count/country.
+struct WclChannelEntry {
+    uint16_t channelSpec;
+    uint8_t  reserved[4];
+    uint8_t  channel;
+    uint8_t  flags;
+} __attribute__((packed));
+
+struct WclChannelInfo {
+    WclChannelEntry channels[400];
+    uint16_t count;
+    uint8_t  country[3];
+    uint8_t  supports6GHz;
+} __attribute__((packed));
+
+// apple80211_channels_info: the native (Skywalk) channel table.
+struct WclNativeChannelInfo {
+    uint8_t  reserved0[8];
+    uint8_t  country[4];
+    uint16_t count;
+    uint16_t channelSpec[400];
+    uint8_t  channel[400];
+    uint8_t  indoor[400];
+    uint8_t  dfs[400];
+    uint8_t  passive[400];
+    uint8_t  supports40MHz[400];
+    uint8_t  supports80MHz[400];
+    uint8_t  reserved1[2];
+    uint32_t firmwareChannelSpec[400];
+    uint32_t channelBitmap[400];
+    uint8_t  reserved2[0x2720 - 0x1910];
+} __attribute__((packed));
+
+struct WclTrafficCounters {
+    uint64_t realtimeInfraTx;
+    uint64_t realtimeInfraRx;
+    uint64_t infraTx;
+    uint64_t infraRx;
+    uint64_t realtimeAwdlTx;
+    uint64_t realtimeNanTx;
+    uint64_t timestampNanoseconds;
+} __attribute__((packed));
+
 enum {
     kWclMsgResetInterface   = 49,
     kWclMsgDriverAvailable  = 55,
@@ -1219,11 +1375,33 @@ static_assert(sizeof(WclLinkStatusEvent) == 0x10, "WCL link status ABI");
 static_assert(sizeof(WclFirstBeaconEvent) == 0x14, "WCL first beacon ABI");
 static_assert(sizeof(WclDeauthEvent) == 0x14, "WCL deauth ABI");
 static_assert(sizeof(WclDriverAvailability) == 0xf8, "WCL driver availability ABI");
+static_assert(sizeof(WclChannelInfo) == 0xc86, "WCL channel info ABI");
+static_assert(sizeof(WclNativeChannelInfo) == 0x2720, "WCL native channel ABI");
+static_assert(sizeof(WclTrafficCounters) == 0x38, "WCL traffic counters ABI");
+
+void RTL8192EE::nativePostLinkEvent(bool up, UInt32 reason) {
+    if (!fAirIf)
+        return;
+    WclLinkStatusEvent link;
+    memset(&link, 0, sizeof(link));
+    memcpy(link.bssid, fNativeBssid, 6);
+    link.up = up ? 1 : 0;
+    link.reason = reason;
+    postMessage(fAirIf, kWclMsgLinkStatus, &link, sizeof(link), true);
+    if (!up)
+        fWclBssInfoLen = 0;
+}
 
 bool RTL8192EE::setPmk(const UInt8 *pmk) {
     if (!pmk)
         return false;
     memcpy(fPmk, pmk, sizeof(fPmk));
+#ifdef RTL8192EE_NATIVE
+    // connectSsidInternal() clears all WPA state (including fPmk) before it
+    // starts the association. Keep the airportd-supplied PMK here so it can
+    // be restored for the in-kext 4-way handshake.
+    memcpy(fNativePmk, pmk, sizeof(fNativePmk));
+#endif
     fPmkValid = true;
     return true;
 }
@@ -1311,6 +1489,8 @@ IOReturn RTL8192EEAirportInterface::setWCL_ASSOCIATE(
 
     const uint32_t personal = (1U << 1) | (1U << 3) | (1U << 10);
     const uint32_t enterprise = (1U << 0) | (1U << 2) | (1U << 11);
+    if ((upperAuth & personal) && (upperAuth & enterprise))
+        return kIOReturnUnsupported;
 
     uint8_t ssid[32];
     uint8_t bssid[6];
@@ -1385,15 +1565,11 @@ IOReturn RTL8192EEAirportInterface::setWCL_LEAVE_NETWORK(
     instance->fNativeKeyInstalled = false;
     instance->fNativeJoinBusy = false;
     instance->fNativePmkJoin = false;
+    instance->fAssociated = false;
+    instance->fDataMode = 0;
+    instance->fWpa2Active = false;
+    instance->clearKeys();
     instance->nativeLinkUp(false);
-    if (instance->fAirIf) {
-        WclLinkStatusEvent link = {};
-        memcpy(link.bssid, instance->fNativeBssid, 6);
-        link.up = 0;
-        link.reason = 255;
-        instance->postMessage(instance->fAirIf, kWclMsgLinkStatus,
-                              &link, sizeof(link), true);
-    }
     return kIOReturnSuccess;
 }
 
@@ -1418,11 +1594,132 @@ IOReturn RTL8192EEAirportInterface::getWCL_EXTENDED_BSS_INFO(
         return kIOReturnBadArgument;
     if (!instance->fNativeAssociated)
         return kIOReturnNotReady;
-    // The rate/MCS blocks are optional for our link-up path; an all-zero
-    // buffer with a successful status is better than a failure, which WCL
-    // interprets as "Update Bss fail" and uses to tear the link down.
-    memset(data, 0, 0x214);
+
+    // Layout matches the macOS 26 reference: rate set at 0x00, HT MCS set at
+    // 0xbc, VHT map at 0xcc, HE map at 0xd4, RSN element at 0x113. WCL treats
+    // a failure here as "Update Bss fail" and can tear the link down, so all
+    // blocks are filled and the status is always success once associated.
+    UInt8 *bytes = reinterpret_cast<UInt8 *>(data);
+    memset(bytes, 0, 0x214);
+    getRATE_SET(reinterpret_cast<apple80211_rate_set_data *>(bytes));
+    getMCS_INDEX_SET(
+        reinterpret_cast<apple80211_mcs_index_set_data *>(bytes + 0xbc));
+
+    apple80211_vht_mcs_index_set_data vht;
+    memset(&vht, 0, sizeof(vht));
+    vht.version = APPLE80211_VERSION;
+    vht.mcs_map = 0xffff;
+    memcpy(bytes + 0xcc, &vht, sizeof(vht));
+
+    UInt32 heVersion = APPLE80211_VERSION;
+    UInt16 heMap = 0xffff;
+    memcpy(bytes + 0xd4, &heVersion, sizeof(heVersion));
+    memcpy(bytes + 0xd8, &heMap, sizeof(heMap));
+
+    const UInt8 *rsn = instance->fNativeRsnLen ? instance->fNativeRsnIe
+                                               : instance->fAssocRsnIe;
+    UInt32 rsnLen = instance->fNativeRsnLen ? instance->fNativeRsnLen
+                                            : instance->fAssocRsnLen;
+    if (rsnLen >= 2 && rsnLen <= 257 && 0x113 + rsnLen <= 0x214)
+        memcpy(bytes + 0x113, rsn, rsnLen);
     return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getWCL_CHANNELS_INFO(
+        apple80211ChannelInfo *data) {
+    if (!data)
+        return kIOReturnBadArgument;
+    WclChannelInfo *info = reinterpret_cast<WclChannelInfo *>(data);
+    memset(info, 0, sizeof(*info));
+    for (UInt32 ch = 1; ch <= 13 && info->count < 400; ch++) {
+        WclChannelEntry &e = info->channels[info->count++];
+        e.channelSpec = (UInt16)(0x1000 | ch);
+        e.channel = (UInt8)ch;
+        e.flags = 0;
+    }
+    info->country[0] = 'U';
+    info->country[1] = 'S';
+    info->country[2] = 0;
+    info->supports6GHz = 0;
+    return info->count ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+IOReturn RTL8192EEAirportInterface::getWCL_VALID_CHANNEL_COUNT(
+        unsigned long *count) {
+    if (!count)
+        return kIOReturnBadArgument;
+    *count = 13;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getWCL_TRAFFIC_COUNTERS(
+        apple80211_wcl_traffic_counters *data) {
+    if (!data || !instance)
+        return kIOReturnBadArgument;
+    WclTrafficCounters *tc = reinterpret_cast<WclTrafficCounters *>(data);
+    memset(tc, 0, sizeof(*tc));
+    tc->realtimeInfraTx = instance->fTxDataOk;
+    tc->realtimeInfraRx = instance->fRxData;
+    tc->infraTx = instance->fTxDataOk;
+    tc->infraRx = instance->fRxData;
+    UInt64 now = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    tc->timestampNanoseconds = now;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getWCL_LOW_LATENCY_INFO(
+        apple80211_low_latency_info *data) {
+    if (!data)
+        return kIOReturnBadArgument;
+    memset(data, 0, 4);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_UPDATE_FAST_LANE(
+        apple80211_fastlane *data) {
+    (void)data;
+    // No fast-lane/TSF offload. Reporting failure makes WCL tear the link
+    // down shortly after association, so accept and ignore the request.
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_SET_SCAN_HOME_AWAY_TIME(
+        scanHomeAndAwayTime *data) {
+    (void)data;
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::setWCL_LINK_STATE_UPDATE(
+        apple80211_wcl_update_link_state *data) {
+    // The base class parses the update (AP address, link up/down, debounce)
+    // and applies it to the interface; this adapter has nothing extra to do.
+    return IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(data);
+}
+
+IOReturn RTL8192EEAirportInterface::getCHANNELS_INFO(
+        apple80211_channels_info *data) {
+    if (!data)
+        return kIOReturnBadArgument;
+    WclNativeChannelInfo *info = reinterpret_cast<WclNativeChannelInfo *>(data);
+    memset(info, 0, sizeof(*info));
+    info->country[0] = 'U';
+    info->country[1] = 'S';
+    for (UInt32 ch = 1; ch <= 13 && info->count < 400; ch++) {
+        UInt16 idx = info->count++;
+        UInt16 spec = (UInt16)(0x1000 | ch);
+        info->channelSpec[idx] = spec;
+        info->firmwareChannelSpec[idx] = spec;
+        info->channel[idx] = (UInt8)ch;
+        info->supports40MHz[idx] = 1;
+        info->channelBitmap[idx] = 3U;
+    }
+    return info->count ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+IOReturn RTL8192EEAirportInterface::getCOUNTRY_CHANNELS_INFO(
+        apple80211_channels_info *data) {
+    return getCHANNELS_INFO(data);
 }
 
 void RTL8192EE::nativeWclScanThread(void *arg) {
@@ -1486,9 +1783,13 @@ void RTL8192EE::nativeWclJoinThread(void *arg) {
         return;
     UInt32 aid = 0;
     static char noPassphrase = '\0';
+    // A non-null passphrase is what makes connectSsidInternal() run the
+    // WPA2/RSNA path. Open joins must pass nullptr or they fail PMK
+    // derivation on an empty string.
+    const char *pass = dev->fNativePmkJoin ? &noPassphrase : nullptr;
     IOReturn ret = dev->connectSsidInternal((const char *)dev->fNativeSsid,
                                             dev->fNativeSsidLen,
-                                            &noPassphrase, 0, &aid);
+                                            pass, 0, &aid);
     dev->fNativePmkJoin = false;
     dev->nativeWclJoinComplete(ret == kIOReturnSuccess, 0);
     dev->release();
@@ -1511,6 +1812,17 @@ void RTL8192EE::nativeWclJoinComplete(bool ok, UInt16 reason) {
         fNativeKeyInstalled = fKeysInstalled;
         fLastApBeacons = fApBeacons;
         fBeaconIdle = 0;
+
+        // connectSsidInternal() completes the 4-way and leaves the link at
+        // data mode 0 (association only) so no unprotected frame can leak
+        // during the handshake. The OS path has no "setdata" step, so open
+        // the proven MGNT-ring data path here (mode 2, not the BE ring).
+        fAssociated = true;
+        memcpy(fAssocBssid, fNativeBssid, 6);
+        fConnectChannel = fNativeChannel;
+        fTxOff = false;
+        fWpa2Active = false;
+        setDataMode(2);
 
         // Cache the associated BSS in the native beacon format. airportd
         // calls getWCL_BSS_INFO() to populate the current-network UI and
@@ -1568,8 +1880,15 @@ void RTL8192EE::nativeWclJoinComplete(bool ok, UInt16 reason) {
         memset(&conn, 0, sizeof(conn));
         memcpy(conn.peers[0].bssid, fNativeBssid, 6);
         postMessage(fAirIf, kWclMsgConnectComplete, &conn, sizeof(conn), true);
+
+        // Publish the interface as running only after the WCL join events,
+        // then let BSD start queueing DHCP/ARP.
+        nativeLinkUp(true);
         IOLog("RTL8192EEAirport: WCL join complete\n");
     } else {
+        fWclBssInfoLen = 0;
+        fDataMode = 0;
+        fAssociated = false;
         WclConnectionEvent conn;
         memset(&conn, 0, sizeof(conn));
         conn.status = reason ? reason : 1;
@@ -1577,6 +1896,7 @@ void RTL8192EE::nativeWclJoinComplete(bool ok, UInt16 reason) {
         memcpy(conn.peers[0].bssid, fNativeBssid, 6);
         conn.peers[0].driverStatus = kIOReturnError;
         postMessage(fAirIf, kWclMsgConnectComplete, &conn, sizeof(conn), true);
+        nativeLinkUp(false);
         IOLog("RTL8192EEAirport: WCL join failed (state %u)\n", fWpaState);
     }
 }

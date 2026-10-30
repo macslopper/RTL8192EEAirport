@@ -501,6 +501,7 @@ public:
     bool             nativeJoin(const UInt8 *ssid, UInt8 ssidLen,
                                 const UInt8 *bssid, UInt32 channel);
     void             nativeLinkUp(bool up);
+    void             nativePostLinkEvent(bool up, UInt32 reason);
     SInt32           nativeSetInterfaceEnable(bool enable);
     virtual IOReturn setPowerState(unsigned long powerStateOrdinal,
                                    IOService *device) APPLE_KEXT_OVERRIDE;

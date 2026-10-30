@@ -2347,6 +2347,15 @@ IOReturn RTL8192EE::connectSsidInternal(const char *ssid, UInt8 ssidLen,
     // replay counter. Clear the hardware CAM before touching the new AP.
     clearKeys();
     clearWpaState();
+#ifdef RTL8192EE_NATIVE
+    // clearWpaState() wipes the PMK. A WCL join supplies the PMK from
+    // airportd (the passphrase never reaches this kext), so restore it for
+    // the in-kext 4-way handshake that follows.
+    if (fNativePmkJoin) {
+        memcpy(fPmk, fNativePmk, sizeof(fPmk));
+        fPmkValid = true;
+    }
+#endif
     // A WPA2 connect is always staged: even if a previous session left full
     // mode enabled, keep BSD output down until the 4-way completes and the
     // operator explicitly runs "setdata 2". Otherwise a queued frame could
@@ -2395,6 +2404,28 @@ IOReturn RTL8192EE::connectSsidInternal(const char *ssid, UInt8 ssidLen,
             }
         }
     }
+#ifdef RTL8192EE_NATIVE
+    // airportd joins a specific BSSID taken from its own scan. Honor it when
+    // it is still in the fresh cache instead of always picking the loudest
+    // BSSID with the same SSID (needed for roaming and for stable reporting).
+    {
+        UInt8 any = 0;
+        for (int k = 0; k < 6; k++)
+            any |= fNativeBssid[k];
+        if (any) {
+            for (UInt32 i = 0; i < fBssCount; i++) {
+                if (fBssCache[i].ssidLen == ssidLen &&
+                    memcmp(fBssCache[i].ssid, ssid, ssidLen) == 0 &&
+                    memcmp(fBssCache[i].bssid, fNativeBssid, 6) == 0) {
+                    bssid = fBssCache[i].bssid;
+                    bestCount = fBssCache[i].count;
+                    bestIndex = i;
+                    break;
+                }
+            }
+        }
+    }
+#endif
     fConnectCandidates = nMatches;
     fConnectSightings = bssid ? bestCount : 0;
     if (bssid)

@@ -69,21 +69,60 @@ symbols — that is why the `macOS26` set is used. Do not mix the two sets.
 * Data path: the BSD interface is the same `IOEthernetInterface`-based wrapper
   used by the validated path; RX/TX continue through `RTL8192EE.cpp`.
 
+## 2026-10-30 control-plane hardening (still not loaded on hardware)
+
+Static review against the upstream macOS 26 WCL implementation found and
+fixed several bring-up blockers that would have failed the first live join:
+
+* **PMK was destroyed before use.** `connectSsidInternal()` calls
+  `clearWpaState()`, which zeroes `fPmk`, on every connect. A WCL join had
+  already received the PMK from airportd, so every native WPA2 join would
+  have failed `BadArgument`. `setPmk()` now keeps a native copy and the
+  connect path restores it before the 4-way handshake.
+* **Open networks ran the WPA2 supplicant.** The join thread always passed a
+  non-null passphrase, which selects the RSNA path. It now passes `nullptr`
+  unless the join is PMK-based.
+* **No data path after a successful WCL join.** The join completion now sets
+  `fAssociated`, the AP BSSID/channel, opens the proven MGNT-ring data mode
+  (`setDataMode(2)`, not the historically unstable BE ring), and only then
+  reports the link up.
+* **Link-up side effects were missing.** `nativeLinkUp()` now starts the
+  macOS 26 BSD output thread, sets `IFF_UP|IFF_RUNNING` on the BSD ifnet
+  under the driver command gate, publishes the AP address and running state,
+  and posts a WCL link-down event on transition.
+* **BSD interface was registered too early.** It is now attached with
+  `register=false` and registered after the skywalk `start()`, matching the
+  reference. `prepareBSDInterface()` runs through the command gate.
+* **Interface enable/disable** overrides on the skywalk interface now run
+  the hardware/output-queue enable before airportd's first scan.
+* **WCL queries implemented**: `getWCL_CHANNELS_INFO`, `getWCL_VALID_CHANNEL_COUNT`,
+  `getWCL_TRAFFIC_COUNTERS`, a fully populated `getWCL_EXTENDED_BSS_INFO`
+  (rates/MCS/VHT/HE/RSN), `getCHANNELS_INFO`, and low-latency info.
+  `setWCL_UPDATE_FAST_LANE` now succeeds instead of making WCL tear the link
+  down, and `setWCL_LINK_STATE_UPDATE` delegates to the base parser.
+* **Requested BSSID is honored** when it is present in the fresh scan cache,
+  instead of always selecting the loudest BSSID with the same SSID.
+* **Detach order**: the BSD interface is detached before the skywalk object
+  it reports from `getProvider()`, avoiding a use-after-free.
+
 ## Known gaps (not claimed working)
 
 * **WPA2-Enterprise / WPA3-SAE / PMF**: the join decoder rejects anything
   other than open or WPA2-PSK/CCMP with a 32-byte PMK. Enterprise needs a
   802.1X supplicant and SAE needs the SAE state machine; neither exists yet.
+  EAPOL is consumed by the in-kext PSK supplicant, so an enterprise handshake
+  cannot be delegated to the OS yet.
 * **Roaming**: no `setWCL_REASSOC`/roam handling; only a fresh join.
-* **Background scan / LQM**: `setWCL_CONFIG_BGSCAN`, `getWCL_CHANNELS_INFO`
-  and LQM updates are stubs. airportd may keep the link up without them, but
-  they are not implemented.
-* **Scan result IEs**: scan results carry no IE blob yet (`ieLength = 0`), so
-  the Wi-Fi UI may show less detail (security/RSN) until IE passthrough from
-  the beacon cache is added.
-* The WCL bridge has **never been loaded on hardware**. It compiles and is
-  ABI-consistent, but no live scan/join has been observed. Treat it as
-  bring-up code, not a validated feature.
+* **Background scan / LQM**: `setWCL_CONFIG_BGSCAN` and LQM updates remain
+  stubs. airportd may keep the link up without them, but they are not
+  implemented.
+* **802.11n rate adaptation / A-MPDU**: TX is fixed-rate single-frame on the
+  MGNT ring; no rate control or block-ack aggregation yet.
+* **Soak**: no >=30 minute native run has been performed.
+* The WCL bridge has **never been loaded on hardware**. It compiles, links
+  with 0 unresolved IO80211 symbols, and is ABI-consistent, but no live
+  scan/join has been observed. Treat it as bring-up code, not a validated
+  feature.
 
 ## Build
 
