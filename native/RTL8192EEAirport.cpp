@@ -810,7 +810,82 @@ IO80211SkywalkInterface *RTL8192EE::getPrimarySkywalkInterface() {
 }
 
 CCLogStream *RTL8192EE::getLogger() const {
-    return nullptr;
+    return fNativeLogger;
+}
+
+IO80211WorkQueue *RTL8192EE::getWorkQueue() const {
+    return fNativeWorkQueue;
+}
+
+bool RTL8192EE::nativeInitLogs() {
+    // IO80211Controller::start() needs both of these before it runs:
+    //   getLogger()    -> IO80211ControllerMonitor::initWithControllerAndProvider
+    //                     bails out when ivars->fLogger is null;
+    //   getWorkQueue() -> addReporterLegend(), the IO80211 command gate,
+    //                     the reporter-calming timer and the timer factory
+    //                     all take an IO80211WorkQueue and fail when it is
+    //                     null.
+    // The reference driver creates an IO80211WorkQueue and a corecapture
+    // log pipe/stream in start() before calling super::start().
+    fNativeWorkQueue = IO80211WorkQueue::workQueue();
+    if (!fNativeWorkQueue) {
+        IOLog("RTL8192EEAirport: IO80211WorkQueue::workQueue failed\n");
+        return false;
+    }
+
+    CCPipeOptions pipeOptions = {};
+    pipeOptions.pipe_type = 0;
+    pipeOptions.log_data_type = 1;
+    pipeOptions.pipe_size = 0x200000;
+    pipeOptions.min_log_size_notify = 0xccccc;
+    pipeOptions.notify_threshold = 1000;
+    strlcpy(pipeOptions.file_name, "RTL8192EE_Logs",
+            sizeof(pipeOptions.file_name));
+    snprintf(pipeOptions.name, sizeof(pipeOptions.name), "wlan%d", 0);
+    strlcpy(pipeOptions.directory_name, "WiFi",
+            sizeof(pipeOptions.directory_name));
+    pipeOptions.pad9 = 0x1000000;
+    pipeOptions.pad10 = 2;
+    pipeOptions.file_options = 0;
+    pipeOptions.log_policy = 0;
+
+    fNativeLogPipe = CCPipe::withOwnerNameCapacity(
+        this, "com.macslopper.RTL8192EEAirport", "DriverLogs", &pipeOptions);
+    if (!fNativeLogPipe) {
+        IOLog("RTL8192EEAirport: CCPipe create failed\n");
+        return false;
+    }
+    // The factory only initializes the pipe; startPipe() creates its event
+    // sources. Qualify the native method, as the reference does: the
+    // legacy CCPipe header describes a different vtable layout.
+    fNativeLogPipeStarted = fNativeLogPipe->CCPipe::startPipe();
+    if (!fNativeLogPipeStarted) {
+        IOLog("RTL8192EEAirport: CCPipe startPipe failed\n");
+        return false;
+    }
+
+    CCStreamOptions logOptions = {};
+    CCStream *logger =
+        CCStream::withPipeAndName(fNativeLogPipe, "RTL8192EE", &logOptions);
+    fNativeLogger = OSDynamicCast(CCLogStream, logger);
+    if (!fNativeLogger) {
+        IOLog("RTL8192EEAirport: CCLogStream create failed\n");
+        if (logger)
+            logger->release();
+        return false;
+    }
+    IOLog("RTL8192EEAirport: log pipe and IO80211 work queue ready\n");
+    return true;
+}
+
+void RTL8192EE::nativeReleaseLogs() {
+    if (fNativeLogPipeStarted && fNativeLogPipe) {
+        fNativeLogPipe->CCPipe::stopPipe();
+        fNativeLogPipeStarted = false;
+    }
+    OSSafeReleaseNULL(fNativeLogger);
+    OSSafeReleaseNULL(fNativeLogPipe);
+    OSSafeReleaseNULL(fNativeWorkQueue);
 }
 
 CommonFaultReporter *RTL8192EE::getFaultReporterFromDriver() {

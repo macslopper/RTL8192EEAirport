@@ -56,6 +56,12 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fChipVersion    = 0;
     fNetIf          = nullptr;
     fWorkLoop       = nullptr;
+#ifdef RTL8192EE_NATIVE
+    fNativeWorkQueue      = nullptr;
+    fNativeLogPipe        = nullptr;
+    fNativeLogger         = nullptr;
+    fNativeLogPipeStarted = false;
+#endif
     fInterruptSrc   = nullptr;
     fInterruptArmed = false;
     fIntrCount      = 0;
@@ -173,8 +179,22 @@ IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
 }
 
 bool RTL8192EE::start(IOService *provider) {
+#ifdef RTL8192EE_NATIVE
+    // IO80211Controller::start() builds its controller monitor and reporter
+    // legend through getLogger() and getWorkQueue(). Both must already
+    // exist: a null logger fails IO80211ControllerMonitor and a null
+    // IO80211WorkQueue fails addReporterLegend(), and either one makes
+    // super::start() return false before the service registers.
+    if (!nativeInitLogs()) {
+        IOLog("RTL8192EE: nativeInitLogs failed\n");
+        return false;
+    }
+#endif
     if (!super::start(provider)) {
         IOLog("RTL8192EE: super::start failed\n");
+#ifdef RTL8192EE_NATIVE
+        nativeReleaseLogs();
+#endif
         return false;
     }
 
@@ -254,6 +274,7 @@ fail:
     // Releases the WCL gate and anything nativeAttachSkywalk() already
     // attached; safe while every member is still null.
     nativeDetachSkywalk();
+    nativeReleaseLogs();
 #endif
     destroyInterruptSource();
     freeDmaRings();
@@ -295,6 +316,11 @@ void RTL8192EE::stop(IOService *provider) {
     fWorkLoop = nullptr;
     fRegs = nullptr;
     super::stop(provider);
+#ifdef RTL8192EE_NATIVE
+    // IO80211Controller::stop()/free() still consult getLogger() and
+    // getWorkQueue(), so drop them only after the superclass is done.
+    nativeReleaseLogs();
+#endif
 }
 
 // ---------------------------------------------------------------------------

@@ -486,6 +486,7 @@ public:
     virtual IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *iface,
                                        apple80211_debug_command *data) APPLE_KEXT_OVERRIDE;
     virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
+    virtual IO80211WorkQueue *getWorkQueue() const APPLE_KEXT_OVERRIDE;
     virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
     virtual IONetworkInterface *createInterface() APPLE_KEXT_OVERRIDE;
     virtual bool     configureInterface(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
@@ -493,6 +494,8 @@ public:
     IOCommandGate *  getNativeGate() const { return fNativeGate; }
 
     // Native request helpers (RTL8192EEAirport.cpp).
+    bool             nativeInitLogs();
+    void             nativeReleaseLogs();
     bool             nativeAttachSkywalk();
     void             nativeDetachSkywalk();
     IOReturn         nativeSetKey(const UInt8 *key, UInt32 keyLen, UInt32 index,
@@ -522,6 +525,10 @@ public:
     RTL8192EEAirportInterface *fAirIf;
     IOEthernetInterface       *fEthIf;
     IOCommandGate             *fNativeGate;
+    IO80211WorkQueue          *fNativeWorkQueue;
+    CCPipe                    *fNativeLogPipe;
+    CCLogStream               *fNativeLogger;
+    bool                       fNativeLogPipeStarted;
     bool                       fNativePower;
 
     // Native station state (no in-kext supplicant: macOS owns 802.11i).

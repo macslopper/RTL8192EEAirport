@@ -33,6 +33,16 @@ against that exact binary:
 An earlier header set (from the kgp-macPro fork) produced 40 mismatched
 symbols — that is why the `macOS26` set is used. Do not mix the two sets.
 
+`IO80211Controller::start()` builds its controller monitor, reporter legend,
+command gate and timer factory before the driver's own `super::start()`
+returns. It requires `getLogger()` and `getWorkQueue()` to be non-null at that
+point: a null logger makes `IO80211ControllerMonitor` fail, and a null
+`IO80211WorkQueue` makes `addReporterLegend()` fail with
+`kIOReturnNotReady` and logs `removeReporterFromLegend(...) failed`. The
+native start path therefore creates an `IO80211WorkQueue` and a corecapture
+log pipe/stream before `super::start()`, exactly like the reference driver,
+and declares `com.apple.driver.corecapture` in `OSBundleLibraries`.
+
 ## What is implemented
 
 * Controller: `isCommandProhibited`, `handleCardSpecific`, `enableFeature`,
