@@ -539,6 +539,8 @@ public:
     UInt32                     fNativeRsnLen;
     UInt32                     fNativeAuthUpper;
     bool                       fNativePmkJoin;
+    UInt8                      fWclBssInfo[0x844];
+    UInt32                     fWclBssInfoLen;
 
     friend class RTL8192EEAirportInterface;
 #endif

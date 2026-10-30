@@ -204,6 +204,7 @@ bool RTL8192EE::start(IOService *provider) {
     fAirIf = nullptr;
     fEthIf = nullptr;
     fNativePower = false;
+    fWclBssInfoLen = 0;
     if (!nativeAttachSkywalk()) {
         IOLog("RTL8192EE: nativeAttachSkywalk failed\n");
         goto fail;

@@ -1341,6 +1341,30 @@ IOReturn RTL8192EEAirportInterface::setWCL_LINK_UP_DONE(void *) {
     return kIOReturnSuccess;
 }
 
+IOReturn RTL8192EEAirportInterface::getWCL_BSS_INFO(
+        apple80211_beacon_msg *data) {
+    if (!instance || !data)
+        return kIOReturnBadArgument;
+    if (instance->fWclBssInfoLen == 0 || !instance->fNativeAssociated)
+        return kIOReturnNotReady;
+    memset(data, 0, sizeof(instance->fWclBssInfo));
+    memcpy(data, instance->fWclBssInfo, instance->fWclBssInfoLen);
+    return kIOReturnSuccess;
+}
+
+IOReturn RTL8192EEAirportInterface::getWCL_EXTENDED_BSS_INFO(
+        apple80211_extended_bss_info *data) {
+    if (!instance || !data)
+        return kIOReturnBadArgument;
+    if (!instance->fNativeAssociated)
+        return kIOReturnNotReady;
+    // The rate/MCS blocks are optional for our link-up path; an all-zero
+    // buffer with a successful status is better than a failure, which WCL
+    // interprets as "Update Bss fail" and uses to tear the link down.
+    memset(data, 0, 0x214);
+    return kIOReturnSuccess;
+}
+
 void RTL8192EE::nativeWclScanThread(void *arg) {
     RTL8192EE *dev = (RTL8192EE *)arg;
     if (!dev)
@@ -1425,6 +1449,41 @@ void RTL8192EE::nativeWclJoinComplete(bool ok, UInt16 reason) {
     if (ok) {
         fNativeAssociated = true;
         fNativeKeyInstalled = fKeysInstalled;
+
+        // Cache the associated BSS in the native beacon format. airportd
+        // calls getWCL_BSS_INFO() to populate the current-network UI and
+        // verify the link after association; returning not-ready here makes
+        // it treat the join as failed.
+        memset(fWclBssInfo, 0, sizeof(fWclBssInfo));
+        WclBeaconMetadata *bss = (WclBeaconMetadata *)fWclBssInfo;
+        bss->channelSpec = (uint16_t)((fNativeChannel <= 14 ? 0x1000 : 0x5000) |
+                                      (fNativeChannel & 0xff));
+        bss->ssidLength = fNativeSsidLen;
+        memcpy(bss->ssid, fNativeSsid, fNativeSsidLen);
+        bss->channel = (uint8_t)fNativeChannel;
+        memcpy(bss->bssid, fNativeBssid, 6);
+        bss->rssi = -55;
+        bss->noise = -95;
+        bss->snr = 40;
+        bss->interval = 100;
+        bss->capability = 0x0411;
+        for (UInt32 i = 0; i < fBssCount; i++) {
+            if (memcmp(fBssCache[i].bssid, fNativeBssid, 6) == 0) {
+                bss->capability = fBssCap[i];
+                break;
+            }
+        }
+        bss->flags = kWclFlagSsidPresent | kWclFlagRssiValid;
+        UInt32 len = sizeof(*bss);
+        if (fNativeRsnLen > 0 && fNativeRsnLen <= 64 &&
+            len + 2 + fNativeRsnLen <= sizeof(fWclBssInfo)) {
+            fWclBssInfo[len++] = 0x30;
+            fWclBssInfo[len++] = (UInt8)fNativeRsnLen;
+            memcpy(fWclBssInfo + len, fNativeRsnIe, fNativeRsnLen);
+            len += fNativeRsnLen;
+        }
+        bss->ieLength = len - sizeof(*bss);
+        fWclBssInfoLen = len;
 
         WclAssociationEvent assoc;
         memset(&assoc, 0, sizeof(assoc));
