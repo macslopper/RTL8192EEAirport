@@ -501,6 +501,8 @@ public:
                                 const UInt8 *bssid, UInt32 channel);
     void             nativeLinkUp(bool up);
     SInt32           nativeSetInterfaceEnable(bool enable);
+    virtual IOReturn setPowerState(unsigned long powerStateOrdinal,
+                                   IOService *device) APPLE_KEXT_OVERRIDE;
     bool             setPmk(const UInt8 *pmk);
     IOReturn         nativeWclJoin(const UInt8 *ssid, UInt8 ssidLen,
                                    const UInt8 *bssid, UInt32 channel,

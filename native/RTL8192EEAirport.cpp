@@ -40,8 +40,12 @@ public:
                                  IO80211SkywalkInterface *skywalk);
     virtual IOReturn attachToDataLinkLayer(IOOptionBits options,
                                            void *parameter) APPLE_KEXT_OVERRIDE;
+    virtual void detachFromDataLinkLayer(IOOptionBits options,
+                                         void *parameter) APPLE_KEXT_OVERRIDE;
+    virtual IOService *getProvider() const APPLE_KEXT_OVERRIDE;
 
     IO80211SkywalkInterface *fSkywalk;
+    bool fIsAttach;
 };
 
 OSDefineMetaClassAndStructors(RTL8192EEAirportEthInterface, IOEthernetInterface);
@@ -51,15 +55,67 @@ bool RTL8192EEAirportEthInterface::initWithSkywalk(
     if (!IOEthernetInterface::init(controller))
         return false;
     fSkywalk = skywalk;
+    fIsAttach = false;
     return true;
 }
 
 IOReturn RTL8192EEAirportEthInterface::attachToDataLinkLayer(
         IOOptionBits options, void *parameter) {
+    // Subtype 3 is the native Wi-Fi/airport subtype. Without it the BSD
+    // interface looks like generic Ethernet to System Settings.
+    if (!setInterfaceSubType(3))
+        IOLog("RTL8192EEAirport: setInterfaceSubType(3) failed\n");
+
     IOReturn ret = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
-    if (ret != kIOReturnSuccess)
+    if (ret != kIOReturnSuccess) {
         IOLog("RTL8192EEAirport: attachToDataLinkLayer failed 0x%x\n", ret);
-    return ret;
+        return ret;
+    }
+    if (!fSkywalk)
+        return kIOReturnNotReady;
+
+    // Publish the BSD identity on the skywalk interface so airportd links
+    // the two objects and the UI shows the right enX name.
+    UInt8 builtIn = 0;
+    fSkywalk->setProperty("built-in", OSData::withBytes(&builtIn, sizeof(builtIn)));
+
+    char infName[IFNAMSIZ];
+    snprintf(infName, sizeof(infName), "%s%u",
+             ifnet_name(getIfnet()), ifnet_unit(getIfnet()));
+    fSkywalk->setProperty("IOInterfaceName", OSString::withCString(infName));
+    fSkywalk->setProperty(kIOInterfaceUnit,
+                          OSNumber::withNumber(ifnet_unit(getIfnet()), 8));
+    fSkywalk->setProperty(kIOInterfaceNamePrefix,
+                          OSString::withCString(ifnet_name(getIfnet())));
+
+    IOEthernetAddress addr;
+    IOEthernetController *eth = OSDynamicCast(IOEthernetController, getController());
+    if (eth && eth->getHardwareAddress(&addr) == kIOReturnSuccess)
+        setProperty(kIOMACAddress, &addr, kIOEthernetAddressSize);
+
+    IOReturn prep = fSkywalk->prepareBSDInterface(getIfnet(), 0);
+    if (prep != kIOReturnSuccess) {
+        IOLog("RTL8192EEAirport: prepareBSDInterface failed 0x%x\n", prep);
+        IOEthernetInterface::detachFromDataLinkLayer(options, parameter);
+        fIsAttach = false;
+        return prep;
+    }
+
+    fIsAttach = true;
+    fSkywalk->registerService();
+    return kIOReturnSuccess;
+}
+
+void RTL8192EEAirportEthInterface::detachFromDataLinkLayer(
+        IOOptionBits options, void *parameter) {
+    IOEthernetInterface::detachFromDataLinkLayer(options, parameter);
+    fIsAttach = false;
+}
+
+IOService *RTL8192EEAirportEthInterface::getProvider() const {
+    // SkywalkFamily casts the provider to IOSkywalkNetworkInterface during
+    // detach; report the skywalk object once the BSD link is attached.
+    return fIsAttach ? fSkywalk : IOEthernetInterface::getProvider();
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +747,26 @@ CommonFaultReporter *RTL8192EE::getFaultReporterFromDriver() {
     return nullptr;
 }
 
+IOReturn RTL8192EE::setPowerState(unsigned long powerStateOrdinal,
+                                 IOService *device) {
+    IOReturn ret = IO80211Controller::setPowerState(powerStateOrdinal, device);
+    // Ordinal 0 is sleep/off. Quiesce the MAC so the chip is not left
+    // mid-DMA across a system sleep; re-run the full bring-up on wake and
+    // tell airportd the driver is available again so it can auto-join.
+    if (powerStateOrdinal == 0) {
+        IOLog("RTL8192EEAirport: power state off, quiescing\n");
+        fNativePower = false;
+        nativeLinkUp(false);
+        hwQuiesce();
+    } else {
+        IOLog("RTL8192EEAirport: power state on, re-initialising\n");
+        fNativePower = true;
+        reinitHardware();
+        nativePostDriverAvailable(true);
+    }
+    return ret;
+}
+
 SInt32 RTL8192EE::nativeSetInterfaceEnable(bool enable) {
     IOLog("RTL8192EEAirport: setInterfaceEnable(%d)\n", enable ? 1 : 0);
     fNativePower = enable;
@@ -754,6 +830,22 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
 
+    // The native personality advertises an 802.11 medium so IONetworkStack
+    // and the Wi-Fi UI treat this as a wireless interface.
+    {
+        OSDictionary *dict = OSDictionary::withCapacity(1);
+        IONetworkMedium *medium =
+            IONetworkMedium::medium(kIOMediumIEEE80211, 144000000);
+        if (dict && medium && IONetworkMedium::addMedium(dict, medium)) {
+            if (IO80211Controller::publishMediumDictionary(dict))
+                setSelectedMedium(medium);
+        }
+        if (medium)
+            medium->release();
+        if (dict)
+            dict->release();
+    }
+
     /* Creates the BSD-facing IOEthernetInterface through createInterface(). */
     if (!IONetworkController::attachInterface(&fNetIf, true)) {
         IOLog("RTL8192EEAirport: BSD attachInterface failed\n");
@@ -767,17 +859,38 @@ bool RTL8192EE::nativeAttachSkywalk() {
         IOLog("RTL8192EEAirport: initRegistrationInfo failed\n");
         return false;
     }
-    if (!fAirIf->registerEthernetInterface(&registInfo, nullptr, 0,
-                                           nullptr, nullptr, 1)) {
-        IOLog("RTL8192EEAirport: registerEthernetInterface failed\n");
+
+    // The skywalk base keeps its own copy of the registration info; the
+    // driver must fill both expansion slots before start().
+    fAirIf->mExpansionData->fRegistrationInfo =
+        (IOSkywalkNetworkInterface::RegistrationInfo *)IOMalloc(
+            sizeof(IOSkywalkNetworkInterface::RegistrationInfo));
+    fAirIf->mExpansionData2->fRegistrationInfo =
+        (IOSkywalkEthernetInterface::RegistrationInfo *)IOMalloc(
+            sizeof(IOSkywalkEthernetInterface::RegistrationInfo));
+    if (!fAirIf->mExpansionData->fRegistrationInfo ||
+        !fAirIf->mExpansionData2->fRegistrationInfo) {
+        IOLog("RTL8192EEAirport: registration info alloc failed\n");
+        return false;
+    }
+    memcpy(fAirIf->mExpansionData->fRegistrationInfo, &registInfo,
+           sizeof(registInfo));
+    memcpy(fAirIf->mExpansionData2->fRegistrationInfo, &registInfo,
+           sizeof(registInfo));
+
+    // Defer the BSD attach so we can finish wiring the registration info;
+    // start() then triggers attachToDataLinkLayer() on our wrapper.
+    fAirIf->deferBSDAttach(true);
+    if (!fAirIf->start(this)) {
+        IOLog("RTL8192EEAirport: skywalk start failed\n");
         return false;
     }
 
     setProperty("built-in", kOSBooleanTrue);
     setProperty("IONetworkRootType", "airport");
-    if (fEthIf)
-        fEthIf->registerService();
-    fAirIf->registerService();
+    if (fNetIf)
+        fNetIf->registerService();
+    setLinkStatus(kIONetworkLinkValid);
     return true;
 }
 
@@ -1061,7 +1174,7 @@ IOReturn RTL8192EEAirportInterface::setWCL_SCAN_REQ(
         return kIOReturnNotReady;
     if (!request)
         return kIOReturnBadArgument;
-    if (instance->fNativeScanBusy)
+    if (instance->fNativeScanBusy || instance->fNativeJoinBusy)
         return kIOReturnBusy;
 
     const uint8_t *p = reinterpret_cast<const uint8_t *>(request);
@@ -1098,10 +1211,11 @@ IOReturn RTL8192EEAirportInterface::setWCL_ASSOCIATE(
         return kIOReturnNotReady;
     if (!request)
         return kIOReturnBadArgument;
-    if (instance->fNativeJoinBusy)
+    if (instance->fNativeJoinBusy || instance->fNativeScanBusy)
         return kIOReturnBusy;
 
     const uint8_t *p = reinterpret_cast<const uint8_t *>(request);
+    uint32_t count     = wclRead32(p + 0x214);
     uint32_t lowerAuth = wclRead32(p + 0x10);
     uint32_t upperAuth = wclRead32(p + 0x14);
     uint32_t ssidLen   = wclRead32(p + 0x1c);
@@ -1112,8 +1226,28 @@ IOReturn RTL8192EEAirportInterface::setWCL_ASSOCIATE(
 
     if (ssidLen == 0 || ssidLen > 32 || rsnLen > sizeof(instance->fNativeRsnIe))
         return kIOReturnBadArgument;
+    if (count == 0 || count > 10)
+        return kIOReturnBadArgument;
     if (lowerAuth != APPLE80211_AUTHTYPE_OPEN)
         return kIOReturnUnsupported;
+
+    // The candidate address must be a real unicast BSSID.
+    if (p[0x21c] & 1)
+        return kIOReturnBadArgument;
+    uint8_t addressBits = 0;
+    for (unsigned i = 0; i < 6; i++)
+        addressBits |= p[0x21c + i];
+    if (!addressBits)
+        return kIOReturnBadArgument;
+
+    // The RSN override, when present, must be one well-formed element.
+    if (rsnLen) {
+        const uint8_t *ie = p + 0xd6;
+        if (rsnLen < 2 || (size_t)ie[1] + 2 != rsnLen)
+            return kIOReturnBadArgument;
+        if (ie[0] != 0x30 && ie[0] != 0xdd)
+            return kIOReturnBadArgument;
+    }
 
     const uint32_t personal = (1U << 1) | (1U << 3) | (1U << 10);
     const uint32_t enterprise = (1U << 0) | (1U << 2) | (1U << 11);
@@ -1240,7 +1374,22 @@ void RTL8192EE::nativeWclScanComplete() {
         md.interval = 100;
         md.capability = (i < 32) ? fBssCap[i] : 0x0411;
         md.flags = kWclFlagSsidPresent | kWclFlagRssiValid;
-        postMessage(fAirIf, kWclMsgScanResult, &md, sizeof(md), true);
+
+        // airportd classifies a BSS from the IEs that follow the fixed
+        // metadata, not from a flag. Without the RSN IE a WPA2 AP looks
+        // open to the Wi-Fi UI and saved-network matching. Append the RSN
+        // element captured by the beacon parser (id 0x30).
+        uint8_t frame[sizeof(WclBeaconMetadata) + 2 + 64];
+        memcpy(frame, &md, sizeof(md));
+        size_t frameLen = sizeof(md);
+        if (i < 32 && fBssRsnLen[i] > 0 && fBssRsnLen[i] <= 64) {
+            frame[frameLen++] = 0x30;
+            frame[frameLen++] = fBssRsnLen[i];
+            memcpy(frame + frameLen, fBssRsnIe[i], fBssRsnLen[i]);
+            frameLen += fBssRsnLen[i];
+        }
+        ((WclBeaconMetadata *)frame)->ieLength = (uint32_t)(frameLen - sizeof(md));
+        postMessage(fAirIf, kWclMsgScanResult, frame, (unsigned long)frameLen, true);
     }
     int32_t status = 0;
     postMessage(fAirIf, kWclMsgScanDone, &status, sizeof(status), true);
@@ -1275,7 +1424,7 @@ void RTL8192EE::nativeWclJoinComplete(bool ok, UInt16 reason) {
         return;
     if (ok) {
         fNativeAssociated = true;
-        fNativeKeyInstalled = fWpa2Active;
+        fNativeKeyInstalled = fKeysInstalled;
 
         WclAssociationEvent assoc;
         memset(&assoc, 0, sizeof(assoc));
