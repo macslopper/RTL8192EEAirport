@@ -180,7 +180,11 @@ stage_and_load() {
     fi
     echo "==> $BUNDLE_ID $VER is present in $AUXKC"
 
-    if load_from_auxkc && [ "$(loaded_version)" = "$VER" ]; then
+    # Exit 28 means the bundle was just added and the running kernel cannot
+    # start it until the next boot; trying to load it now only produces a
+    # misleading "no IO80211Controller" dump.
+    if [ "$rc" -ne 28 ] &&
+       load_from_auxkc && [ "$(loaded_version)" = "$VER" ]; then
         show_state
         exit 0
     fi

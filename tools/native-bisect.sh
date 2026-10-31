@@ -19,11 +19,34 @@ set -u
 STAGE_FILE=/var/tmp/rtl8192ee-stage
 TRACE_FILE=/var/tmp/rtl8192ee-native.log
 BUNDLE_ID=com.macslopper.RTL8192EEAirport
+FORCE=0
+if [ "${1:-}" = "--force" ]; then
+    FORCE=1
+    shift
+fi
 START="${1:-1}"
 
 if [ "$(id -u)" != "0" ]; then
     echo "error: run as root (sudo $0 $*)" >&2
     exit 2
+fi
+
+# A trace that does not end in a clean stop or a full registration means the
+# previous load crashed. Do not rerun blindly and crash the same way again.
+if [ -r "$TRACE_FILE" ] && [ "$FORCE" = 0 ]; then
+    last="$(tail -1 "$TRACE_FILE")"
+    case "$last" in
+        *"stage limit stops"*|*"start:9 registered"*)
+            ;;
+        *)
+            echo "!! the last trace line does not look like a finished load:"
+            echo "    $last"
+            echo "!! a previous run probably crashed at that point."
+            echo "!! Read the trace instead of rerunning:  cat $TRACE_FILE"
+            echo "!! (to override anyway:  sudo $0 --force N)"
+            exit 4
+            ;;
+    esac
 fi
 
 if [ ! -d /Library/KernelCollections ] ||
