@@ -50,6 +50,35 @@ echo "$KEXT"
 echo "  libraries needed:   $(printf '%s\n' "$needed" | wc -l | tr -d ' ')"
 echo "  libraries declared: $(printf '%s\n' "$declared" | wc -l | tr -d ' ')"
 
+# kmutil also refuses a bundle that has weak references at all:
+#
+#   Could not use '<bundle>' because: Has weak references but does not test
+#   for them.  Test for weak references with OSKextSymbolIsResolved().
+#
+# On x86_64 the usual cause is a function whose stack frame crosses the 4 KB
+# probe threshold: clang emits a call to ___chkstk_darwin, a weak import in
+# the kernel. Keep such frames split up instead of adding a weak reference.
+BIN="$KEXT/Contents/MacOS/$(/usr/libexec/PlistBuddy \
+        -c 'Print :CFBundleExecutable' "$PLIST" 2>/dev/null)"
+weak=""
+if [ -f "$BIN" ]; then
+    weak=$(nm -m "$BIN" 2>/dev/null | grep -i 'weak external' || true)
+fi
+if [ -n "$weak" ]; then
+    echo "  weak references:    $(printf '%s\n' "$weak" | wc -l | tr -d ' ')"
+else
+    echo "  weak references:    0"
+fi
+
+if [ -n "$weak" ]; then
+    echo "  WEAK references (kmutil will reject this bundle):" >&2
+    printf '%s\n' "$weak" | sed 's/^/    /' >&2
+    echo "error: remove the weak reference before staging (see comment above)" >&2
+    exit 1
+fi
+
+echo "  no weak references: OK"
+
 if [ -n "$missing" ]; then
     echo "  MISSING from OSBundleLibraries:" >&2
     printf '    %s\n' $missing >&2

@@ -852,6 +852,24 @@ bool RTL8192EE::nativeInitLogs() {
         return false;
     }
 
+    // Keep each CCPipeOptions/CCStreamOptions in its own small frame. A
+    // single function holding all of them exceeds the 4 KB x86_64 stack
+    // probe threshold, which makes clang emit a call to
+    // ___chkstk_darwin; that symbol is a weak import in the kernel and
+    // kmutil refuses to stage a kext "Has weak references but does not test
+    // for them".
+    if (!nativeCreateLogPipe())
+        return false;
+    if (!nativeCreateDataPathPipe())
+        return false;
+    if (!nativeCreateSnapshotReporter())
+        return false;
+
+    IOLog("RTL8192EEAirport: log pipe, fault reporter and IO80211 work queue ready\n");
+    return true;
+}
+
+bool RTL8192EE::nativeCreateLogPipe() {
     CCPipeOptions pipeOptions = {};
     pipeOptions.pipe_type = 0;
     pipeOptions.log_data_type = 1;
@@ -893,11 +911,14 @@ bool RTL8192EE::nativeInitLogs() {
             logger->release();
         return false;
     }
+    return true;
+}
 
-    // Data-path pipe: IO80211Family's corecapture glue asks the controller
-    // for log, event and snapshot pipes through getLogPipes(). The reference
-    // driver publishes all three; a missing event pipe leaves the data-path
-    // traces unattached.
+bool RTL8192EE::nativeCreateDataPathPipe() {
+    // IO80211Family's corecapture glue asks the controller for log, event
+    // and snapshot pipes through getLogPipes(). The reference driver
+    // publishes all three; a missing event pipe leaves the data-path traces
+    // unattached.
     CCPipeOptions dataOptions = {};
     dataOptions.pipe_type = 0;
     dataOptions.log_data_type = 0;
@@ -909,7 +930,7 @@ bool RTL8192EE::nativeInitLogs() {
     snprintf(dataOptions.name, sizeof(dataOptions.name), "wlan%d", 0);
     strlcpy(dataOptions.directory_name, "WiFi",
             sizeof(dataOptions.directory_name));
-    dataOptions.pad9 = (UInt32)(0x202800000ULL >> 32);      /* HIGHER32 */
+    dataOptions.pad9 = (UInt32)(0x202800000ULL >> 32);            /* HIGHER32 */
     dataOptions.pad10 = (UInt32)(0x202800000ULL & 0xffffffffULL); /* LOWER32 */
     dataOptions.file_options = 0;
     dataOptions.log_policy = 0;
@@ -926,7 +947,10 @@ bool RTL8192EE::nativeInitLogs() {
         IOLog("RTL8192EEAirport: data path pipe startPipe failed\n");
         return false;
     }
+    return true;
+}
 
+bool RTL8192EE::nativeCreateSnapshotReporter() {
     // IO80211Controller::findAndAttachToFaultReporter() panics when
     // getFaultReporterFromDriver() returns null ("No ivars->_faultReporter"
     // at IO80211Controller.cpp:0xB3D). Build the same corecapture chain as
@@ -978,8 +1002,6 @@ bool RTL8192EE::nativeInitLogs() {
         IOLog("RTL8192EEAirport: IO80211FaultReporter create failed\n");
         return false;
     }
-
-    IOLog("RTL8192EEAirport: log pipe, fault reporter and IO80211 work queue ready\n");
     return true;
 }
 

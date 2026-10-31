@@ -497,6 +497,9 @@ public:
 
     // Native request helpers (RTL8192EEAirport.cpp).
     bool             nativeInitLogs();
+    bool             nativeCreateLogPipe();
+    bool             nativeCreateDataPathPipe();
+    bool             nativeCreateSnapshotReporter();
     void             nativeReleaseLogs();
     bool             nativeAttachSkywalk();
     void             nativeDetachSkywalk();
