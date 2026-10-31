@@ -194,6 +194,15 @@ exports this symbol`, because `OSBundleLibraries` omitted
 `com.apple.iokit.IOPCIFamily`; `tools/check-kext-libs.sh <kext>` now checks
 that every library kmutil needs is declared, and both build scripts run it.
 
+The second attempt failed with `Could not use
+'com.macslopper.RTL8192EEAirport' because: Has weak references but does not
+test for them`. `nm -m` showed a single weak external, `____chkstk_darwin`,
+imported because `nativeInitLogs()` kept five `CCPipeOptions`/`CCStreamOptions`
+structures (about 0x350 bytes each) in one frame and crossed the 4 KB x86_64
+stack-probe threshold. The log setup is now split into three helpers with one
+options structure each, and `check-kext-libs.sh` fails the build if any weak
+external reappears.
+
 To restore the proven path:
 
 ```sh
