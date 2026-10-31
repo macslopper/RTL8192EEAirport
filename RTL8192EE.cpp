@@ -278,10 +278,10 @@ bool RTL8192EE::start(IOService *provider) {
 
 fail:
 #ifdef RTL8192EE_NATIVE
-    // Releases the WCL gate and anything nativeAttachSkywalk() already
-    // attached; safe while every member is still null.
+    // Release the BSD/skywalk side first, but keep the corecapture pipes and
+    // IO80211 work queue alive: IO80211Controller::stop() still calls
+    // getLogger()/getWorkQueue(), so they must outlive super::stop().
     nativeDetachSkywalk();
-    nativeReleaseLogs();
 #endif
     destroyInterruptSource();
     freeDmaRings();
@@ -291,6 +291,9 @@ fail:
         fPciDevice = nullptr;
     }
     super::stop(provider);
+#ifdef RTL8192EE_NATIVE
+    nativeReleaseLogs();
+#endif
     return false;
 }
 
