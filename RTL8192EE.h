@@ -127,6 +127,13 @@ struct RTL8192EEDebug {
     UInt32 rokStalls;      // ROK interrupts that drained zero frames
 };
 
+#ifdef RTL8192EE_NATIVE
+// Crash-proof breadcrumbs: IOLog dies with the reboot on this machine, so the
+// native build also appends each line to /var/tmp/rtl8192ee-native.log.
+void RTL8192EENativeTrace(const char *fmt, ...);
+void RTL8192EENativeTraceReset();
+#endif
+
 class RTL8192EE : public RTL8192EE_BASE {
     OSDeclareDefaultStructors(RTL8192EE);
 
@@ -501,8 +508,10 @@ public:
     IOCommandGate *  getNativeGate() const { return fNativeGate; }
 
     // Native request helpers (RTL8192EEAirport.cpp).
-    // rtlstage=N boot-arg bisect: each start() phase stops at stage N so a
-    // crash can be attributed without a readable panic log. 12 = full.
+    // rtlstage=N bisect: each start() phase stops at stage N so a crash can
+    // be attributed without a readable panic log. The gate is read from
+    // /var/tmp/rtl8192ee-stage (then the boot-arg), so it can be changed
+    // without a reboot or a restaging. 12 = full.
     int              nativeStageLimit();
     bool             nativeInitLogs();
     bool             nativeCreateLogPipe();

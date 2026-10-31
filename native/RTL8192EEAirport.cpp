@@ -27,6 +27,13 @@
 #include <kern/clock.h>
 #include <net/if.h>
 #include <string.h>
+#include <stdarg.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <sys/uio.h>
+#include <sys/fcntl.h>
+#include <sys/mount.h>
+#include <sys/proc.h>
 
 // ---------------------------------------------------------------------------
 // Ethernet wrapper handed to the BSD stack.
@@ -73,13 +80,13 @@ IOReturn RTL8192EEAirportEthInterface::attachToDataLinkLayer(
     // Subtype 3 is the native Wi-Fi/airport subtype. Without it the BSD
     // interface looks like generic Ethernet to System Settings.
     if (!setInterfaceSubType(3)) {
-        IOLog("RTL8192EEAirport: setInterfaceSubType(3) failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: setInterfaceSubType(3) failed\n");
         return kIOReturnNotReady;
     }
 
     IOReturn ret = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
     if (ret != kIOReturnSuccess) {
-        IOLog("RTL8192EEAirport: attachToDataLinkLayer failed 0x%x\n", ret);
+        RTL8192EENativeTrace("RTL8192EEAirport: attachToDataLinkLayer failed 0x%x\n", ret);
         return ret;
     }
     if (!fSkywalk)
@@ -114,7 +121,7 @@ IOReturn RTL8192EEAirportEthInterface::attachToDataLinkLayer(
         ? gate->runAction(prepareBSDAction, this, nullptr, nullptr, nullptr)
         : fSkywalk->prepareBSDInterface(getIfnet(), 0);
     if (prep != kIOReturnSuccess) {
-        IOLog("RTL8192EEAirport: prepareBSDInterface failed 0x%x\n", prep);
+        RTL8192EENativeTrace("RTL8192EEAirport: prepareBSDInterface failed 0x%x\n", prep);
         IOEthernetInterface::detachFromDataLinkLayer(options, parameter);
         fIsAttach = false;
         return prep;
@@ -171,7 +178,7 @@ bool RTL8192EEAirportInterface::init(IOService *provider) {
         return false;
     instance = OSDynamicCast(RTL8192EE, provider);
     if (!instance) {
-        IOLog("RTL8192EEAirport: interface provider is not RTL8192EE\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: interface provider is not RTL8192EE\n");
         return false;
     }
     fScanReported = false;
@@ -837,20 +844,152 @@ bool RTL8192EE::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
     return ret && fNativeLogPipe && fNativeDataPathPipe && fNativeSnapshotsPipe;
 }
 
+// --- file-backed trace and stage gate ------------------------------------
+// This machine does not keep a panic log: a native load reboots with no
+// panic-full report, no aapl,panic-info, and IOLog never reaches the unified
+// log, so a crash leaves no evidence at all. Write the breadcrumbs to a file
+// on the data volume instead; it survives the crash and the next boot can
+// read exactly where start() stopped.
+//
+// The same file supplies the rtlstage=N gate, so bisecting needs neither a
+// reboot nor a restaging: change the number, unload, load again. Boot-arg
+// rtlstage is still honoured as a fallback, and NVRAM rtlstage as a second
+// fallback (OpenCore rewrites boot-args at every boot on this machine, so the
+// boot-arg alone is not reliable).
+#define RTL_NATIVE_TRACE_PATH "/var/tmp/rtl8192ee-native.log"
+#define RTL_NATIVE_STAGE_PATH "/var/tmp/rtl8192ee-stage"
+
+static int rtlNativeWriteFile(const char *path, const char *data, int len) {
+    vfs_context_t ctx = vfs_context_create(NULL);
+    vnode_t vp = NULL;
+    // Rewrite the whole file rather than append: O_APPEND is applied by the
+    // write(2) syscall, not by vn_rdwr(), which writes at the offset it is
+    // given. Rewriting from an in-memory copy keeps the file consistent and
+    // leaves a complete prefix if the machine dies mid-write.
+    errno_t err = vnode_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644, 0,
+                             &vp, ctx);
+    if (err != 0 || vp == NULL) {
+        vfs_context_rele(ctx);
+        return -1;
+    }
+    int resid = 0;
+    err = vn_rdwr(UIO_WRITE, vp, (caddr_t)data, len, 0, UIO_SYSSPACE,
+                  IO_NOCACHE, vfs_context_ucred(ctx), &resid, NULL);
+    (void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
+    vnode_close(vp, FWRITE, ctx);
+    vfs_context_rele(ctx);
+    return err;
+}
+
+// The trace is small and written whole; 8 KB holds a full start() plus the
+// stop path. If it ever overflows, the oldest half is dropped.
+#define RTL_NATIVE_TRACE_MAX 8192
+static char gNativeTraceBuf[RTL_NATIVE_TRACE_MAX];
+static int  gNativeTraceLen = 0;
+
+static int rtlNativeReadFile(const char *path, char *buf, int len) {
+    vfs_context_t ctx = vfs_context_create(NULL);
+    vnode_t vp = NULL;
+    errno_t err = vnode_open(path, O_RDONLY, 0, 0, &vp, ctx);
+    if (err != 0 || vp == NULL) {
+        vfs_context_rele(ctx);
+        return -1;
+    }
+    int resid = 0;
+    err = vn_rdwr(UIO_READ, vp, buf, len, 0, UIO_SYSSPACE, IO_NOCACHE,
+                  vfs_context_ucred(ctx), &resid, NULL);
+    vnode_close(vp, FREAD, ctx);
+    vfs_context_rele(ctx);
+    if (err != 0)
+        return -1;
+    return len - resid;
+}
+
+static bool rtlNativeParseInt(const char *s, int *out) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+        s++;
+    if (*s < '0' || *s > '9')
+        return false;
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        s++;
+        if (v > 1000000)
+            break;
+    }
+    *out = v;
+    return true;
+}
+
+void RTL8192EENativeTrace(const char *fmt, ...) {
+    char line[320];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if (n > (int)sizeof(line) - 2)
+        n = (int)sizeof(line) - 2;
+    // Some callers still carry their own newline.
+    if (n == 0 || line[n - 1] != '\n')
+        line[n++] = '\n';
+    line[n] = '\0';
+    IOLog("%s", line);
+    if (gNativeTraceLen + n > RTL_NATIVE_TRACE_MAX) {
+        int drop = RTL_NATIVE_TRACE_MAX / 2;
+        if (drop > gNativeTraceLen)
+            drop = gNativeTraceLen;
+        memmove(gNativeTraceBuf, gNativeTraceBuf + drop,
+                (size_t)(gNativeTraceLen - drop));
+        gNativeTraceLen -= drop;
+    }
+    memcpy(gNativeTraceBuf + gNativeTraceLen, line, (size_t)n);
+    gNativeTraceLen += n;
+    rtlNativeWriteFile(RTL_NATIVE_TRACE_PATH, gNativeTraceBuf,
+                       gNativeTraceLen);
+}
+
+void RTL8192EENativeTraceReset() {
+    const char *header = "=== RTL8192EEAirport native load ===\n";
+    int n = (int)strlen(header);
+    if (n > RTL_NATIVE_TRACE_MAX)
+        n = RTL_NATIVE_TRACE_MAX;
+    memcpy(gNativeTraceBuf, header, (size_t)n);
+    gNativeTraceLen = n;
+    IOLog("%s", header);
+    rtlNativeWriteFile(RTL_NATIVE_TRACE_PATH, gNativeTraceBuf,
+                       gNativeTraceLen);
+}
+
 int RTL8192EE::nativeStageLimit() {
-    // Boot-arg bisect for a machine that cannot keep a panic log: load with
-    // rtlstage=N and start() stops after phase N. 12 (or no argument) is the
-    // full bring-up. Set it with:
-    //   sudo nvram boot-args="$(nvram boot-args | sed 's/rtlstage=[0-9]*//g') rtlstage=7"
-    // then reboot, load, and observe only crash / no-crash.
+    char buf[32];
+    int n = rtlNativeReadFile(RTL_NATIVE_STAGE_PATH, buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        int stage = 0;
+        if (rtlNativeParseInt(buf, &stage)) {
+            if (stage < 0)
+                stage = 0;
+            if (stage > 12)
+                stage = 12;
+            RTL8192EENativeTrace("RTL8192EEAirport: stage limit %d from %s",
+                                 stage, RTL_NATIVE_STAGE_PATH);
+            return stage;
+        }
+    }
     int stage = 12;
-    if (!PE_parse_boot_argn("rtlstage", &stage, sizeof(stage)))
-        return 12;
-    if (stage < 0)
-        stage = 0;
-    if (stage > 12)
-        stage = 12;
-    return stage;
+    if (PE_parse_boot_argn("rtlstage", &stage, sizeof(stage))) {
+        if (stage < 0)
+            stage = 0;
+        if (stage > 12)
+            stage = 12;
+        RTL8192EENativeTrace("RTL8192EEAirport: stage limit %d from boot-arg",
+                             stage);
+        return stage;
+    }
+    RTL8192EENativeTrace("RTL8192EEAirport: stage limit 12 (full)");
+    return 12;
 }
 
 bool RTL8192EE::nativeInitLogs() {
@@ -863,17 +1002,17 @@ bool RTL8192EE::nativeInitLogs() {
     //                     null.
     // The reference driver creates an IO80211WorkQueue and a corecapture
     // log pipe/stream in start() before calling super::start().
-    IOLog("RTL8192EEAirport: logs:a work queue\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:a work queue\n");
     // createWorkLoop() normally created this already; reuse it so the base,
     // the corecapture reporter and the data path share one queue.
     if (!fNativeWorkQueue)
         fNativeWorkQueue = IO80211WorkQueue::workQueue();
     if (!fNativeWorkQueue) {
-        IOLog("RTL8192EEAirport: IO80211WorkQueue::workQueue failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: IO80211WorkQueue::workQueue failed\n");
         return false;
     }
     fWorkLoop = fNativeWorkQueue;
-    IOLog("RTL8192EEAirport: logs:b work queue ok\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:b work queue ok\n");
 
     // Keep each CCPipeOptions/CCStreamOptions in its own small frame. A
     // single function holding all of them exceeds the 4 KB x86_64 stack
@@ -881,20 +1020,20 @@ bool RTL8192EE::nativeInitLogs() {
     // ___chkstk_darwin; that symbol is a weak import in the kernel and
     // kmutil refuses to stage a kext "Has weak references but does not test
     // for them".
-    IOLog("RTL8192EEAirport: logs:c log pipe\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:c log pipe\n");
     if (!nativeCreateLogPipe())
         return false;
-    IOLog("RTL8192EEAirport: logs:d log pipe ok\n");
-    IOLog("RTL8192EEAirport: logs:e datapath pipe\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:d log pipe ok\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:e datapath pipe\n");
     if (!nativeCreateDataPathPipe())
         return false;
-    IOLog("RTL8192EEAirport: logs:f datapath pipe ok\n");
-    IOLog("RTL8192EEAirport: logs:g snapshot reporter\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:f datapath pipe ok\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:g snapshot reporter\n");
     if (!nativeCreateSnapshotReporter())
         return false;
-    IOLog("RTL8192EEAirport: logs:h snapshot reporter ok\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:h snapshot reporter ok\n");
 
-    IOLog("RTL8192EEAirport: log pipe, fault reporter and IO80211 work queue ready\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: log pipe, fault reporter and IO80211 work queue ready\n");
     return true;
 }
 
@@ -915,30 +1054,30 @@ bool RTL8192EE::nativeCreateLogPipe() {
     pipeOptions.file_options = 0;
     pipeOptions.log_policy = 0;
 
-    IOLog("RTL8192EEAirport: logs:c1 CCPipe create\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:c1 CCPipe create\n");
     fNativeLogPipe = CCPipe::withOwnerNameCapacity(
         this, "com.macslopper.RTL8192EEAirport", "DriverLogs", &pipeOptions);
     if (!fNativeLogPipe) {
-        IOLog("RTL8192EEAirport: CCPipe create failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: CCPipe create failed\n");
         return false;
     }
     // The factory only initializes the pipe; startPipe() creates its event
     // sources. Qualify the native method, as the reference does: the
     // legacy CCPipe header describes a different vtable layout.
-    IOLog("RTL8192EEAirport: logs:c2 startPipe\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:c2 startPipe\n");
     fNativeLogPipeStarted = fNativeLogPipe->CCPipe::startPipe();
     if (!fNativeLogPipeStarted) {
-        IOLog("RTL8192EEAirport: CCPipe startPipe failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: CCPipe startPipe failed\n");
         return false;
     }
 
-    IOLog("RTL8192EEAirport: logs:c3 CCLogStream create\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:c3 CCLogStream create\n");
     CCStreamOptions logOptions = {};
     CCStream *logger =
         CCStream::withPipeAndName(fNativeLogPipe, "RTL8192EE", &logOptions);
     fNativeLogger = OSDynamicCast(CCLogStream, logger);
     if (!fNativeLogger) {
-        IOLog("RTL8192EEAirport: CCLogStream create failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: CCLogStream create failed\n");
         if (logger)
             logger->release();
         return false;
@@ -971,12 +1110,12 @@ bool RTL8192EE::nativeCreateDataPathPipe() {
         this, "com.macslopper.RTL8192EEAirport", "DatapathEvents",
         &dataOptions);
     if (!fNativeDataPathPipe) {
-        IOLog("RTL8192EEAirport: data path pipe create failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: data path pipe create failed\n");
         return false;
     }
     fNativeDataPathPipeStarted = fNativeDataPathPipe->CCPipe::startPipe();
     if (!fNativeDataPathPipeStarted) {
-        IOLog("RTL8192EEAirport: data path pipe startPipe failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: data path pipe startPipe failed\n");
         return false;
     }
     return true;
@@ -1003,16 +1142,16 @@ bool RTL8192EE::nativeCreateSnapshotReporter() {
         this, "com.macslopper.RTL8192EEAirport", "StateSnapshots",
         &snapshotOptions);
     if (!fNativeSnapshotsPipe) {
-        IOLog("RTL8192EEAirport: snapshot pipe create failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: snapshot pipe create failed\n");
         return false;
     }
     fNativeSnapshotsPipeStarted = fNativeSnapshotsPipe->CCPipe::startPipe();
     if (!fNativeSnapshotsPipeStarted) {
-        IOLog("RTL8192EEAirport: snapshot pipe startPipe failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: snapshot pipe startPipe failed\n");
         return false;
     }
 
-    IOLog("RTL8192EEAirport: logs:g1 fault stream\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:g1 fault stream\n");
     CCStreamOptions faultOptions = {};
     faultOptions.stream_type = 1;
     faultOptions.console_level = 0xFFFFFFFFFFFFFFFFULL;
@@ -1020,21 +1159,21 @@ bool RTL8192EE::nativeCreateSnapshotReporter() {
         fNativeSnapshotsPipe, "FaultReporter", &faultOptions);
     CCDataStream *dataStream = OSDynamicCast(CCDataStream, fNativeFaultStream);
     if (!dataStream) {
-        IOLog("RTL8192EEAirport: fault stream create failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: fault stream create failed\n");
         return false;
     }
-    IOLog("RTL8192EEAirport: logs:g2 CCFaultReporter\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:g2 CCFaultReporter\n");
     fNativeCoreFaultReporter = CCFaultReporter::withStreamWorkloop(
         dataStream, fNativeWorkQueue);
     if (!fNativeCoreFaultReporter) {
-        IOLog("RTL8192EEAirport: CCFaultReporter create failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: CCFaultReporter create failed\n");
         return false;
     }
-    IOLog("RTL8192EEAirport: logs:g3 IO80211FaultReporter\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: logs:g3 IO80211FaultReporter\n");
     fNativeFaultReporter =
         IO80211FaultReporter::allocWithParams(fNativeCoreFaultReporter);
     if (!OSDynamicCast(CommonFaultReporter, fNativeFaultReporter)) {
-        IOLog("RTL8192EEAirport: IO80211FaultReporter create failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: IO80211FaultReporter create failed\n");
         return false;
     }
     return true;
@@ -1127,13 +1266,13 @@ bool RTL8192EE::configureInterface(IONetworkInterface *netif) {
 // ---------------------------------------------------------------------------
 
 bool RTL8192EE::nativeAttachSkywalk() {
-    IOLog("RTL8192EEAirport: nativeAttachSkywalk\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: nativeAttachSkywalk\n");
 
     fAirIf = new RTL8192EEAirportInterface;
     if (!fAirIf)
         return false;
     if (!fAirIf->init(this)) {
-        IOLog("RTL8192EEAirport: interface init failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: interface init failed\n");
         fAirIf->release();
         fAirIf = nullptr;
         return false;
@@ -1142,21 +1281,21 @@ bool RTL8192EE::nativeAttachSkywalk() {
     fAirIf->setInterfaceId(1);
 
     if (!fAirIf->attach(this)) {
-        IOLog("RTL8192EEAirport: skywalk attach failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: skywalk attach failed\n");
         return false;
     }
-    IOLog("RTL8192EEAirport: sky:1 attached\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: sky:1 attached\n");
     if (nativeStageLimit() < 8) {
-        IOLog("RTL8192EEAirport: stage limit stops after sky:1\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:1\n");
         return false;
     }
     if (!attachInterface(fAirIf, this)) {
-        IOLog("RTL8192EEAirport: IO80211 attachInterface failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: IO80211 attachInterface failed\n");
         return false;
     }
-    IOLog("RTL8192EEAirport: sky:2 IO80211 attachInterface ok\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: sky:2 IO80211 attachInterface ok\n");
     if (nativeStageLimit() < 9) {
-        IOLog("RTL8192EEAirport: stage limit stops after sky:2\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:2\n");
         return false;
     }
 
@@ -1180,12 +1319,12 @@ bool RTL8192EE::nativeAttachSkywalk() {
        Register it only after the skywalk start(), like the reference: the
        deferred attach then has valid registration info to hand to BSD. */
     if (!IONetworkController::attachInterface(&fNetIf, false)) {
-        IOLog("RTL8192EEAirport: BSD attachInterface failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: BSD attachInterface failed\n");
         return false;
     }
-    IOLog("RTL8192EEAirport: sky:3 BSD interface attached\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: sky:3 BSD interface attached\n");
     if (nativeStageLimit() < 10) {
-        IOLog("RTL8192EEAirport: stage limit stops after sky:3\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:3\n");
         return false;
     }
     fEthIf = OSDynamicCast(IOEthernetInterface, fNetIf);
@@ -1193,7 +1332,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
     IOSkywalkEthernetInterface::RegistrationInfo registInfo;
     memset(&registInfo, 0, sizeof(registInfo));
     if (!fAirIf->initRegistrationInfo(&registInfo, 1, sizeof(registInfo))) {
-        IOLog("RTL8192EEAirport: initRegistrationInfo failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: initRegistrationInfo failed\n");
         return false;
     }
 
@@ -1207,7 +1346,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
             sizeof(IOSkywalkEthernetInterface::RegistrationInfo));
     if (!fAirIf->mExpansionData->fRegistrationInfo ||
         !fAirIf->mExpansionData2->fRegistrationInfo) {
-        IOLog("RTL8192EEAirport: registration info alloc failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: registration info alloc failed\n");
         return false;
     }
     memcpy(fAirIf->mExpansionData->fRegistrationInfo, &registInfo,
@@ -1218,14 +1357,14 @@ bool RTL8192EE::nativeAttachSkywalk() {
     // Defer the BSD attach so we can finish wiring the registration info;
     // start() then triggers attachToDataLinkLayer() on our wrapper.
     fAirIf->deferBSDAttach(true);
-    IOLog("RTL8192EEAirport: sky:4 skywalk start begin\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: sky:4 skywalk start begin\n");
     if (!fAirIf->start(this)) {
-        IOLog("RTL8192EEAirport: skywalk start failed\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: skywalk start failed\n");
         return false;
     }
-    IOLog("RTL8192EEAirport: sky:5 skywalk start ok\n");
+    RTL8192EENativeTrace("RTL8192EEAirport: sky:5 skywalk start ok\n");
     if (nativeStageLimit() < 11) {
-        IOLog("RTL8192EEAirport: stage limit stops after sky:5\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:5\n");
         return false;
     }
 
@@ -1246,7 +1385,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         fWorkLoop->addEventSource(fBeaconTimer) == kIOReturnSuccess) {
         fBeaconTimer->setTimeoutMS(2000);
     } else {
-        IOLog("RTL8192EEAirport: beacon watchdog unavailable\n");
+        RTL8192EENativeTrace("RTL8192EEAirport: beacon watchdog unavailable\n");
         if (fBeaconTimer) {
             fBeaconTimer->release();
             fBeaconTimer = nullptr;

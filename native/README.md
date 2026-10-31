@@ -230,23 +230,46 @@ corecapture/Skywalk setup:
     start:7/8 attach skywalk   (sky:1..5 inside)
     start:9 registered
 
-For a machine that cannot read the console at all, `tools/native-stage.sh N`
-sets an `rtlstage=N` boot-arg that makes `start()` stop after phase N, so
-crash / no-crash alone localizes the fault:
+On this machine the breadcrumbs are not enough on their own: the kernel
+reboots with no panic report, and `IOLog` does not reach the unified log, so
+`dmesg` from the next boot has nothing. The native build therefore writes
+every breadcrumb to a file that survives the crash:
+
+    /var/tmp/rtl8192ee-native.log
+
+The file is rewritten from an in-memory copy on every line (a complete
+prefix survives a mid-write fault) and truncated at the start of each load,
+so after a crash its last line names the phase that faulted.
+
+The same build reads its bisect gate from a file, not from the boot-arg:
+
+    /var/tmp/rtl8192ee-stage      one integer, 1..12
+
+OpenCore rewrites `boot-args` from `config.plist` at every boot on this
+machine, so a runtime `nvram boot-args=... rtlstage=N` is discarded on the
+next start. The file gate needs neither a reboot nor a restaging:
+
+    sudo tools/native-stage.sh 6            # stop after the WCL gate
+    sudo kmutil unload -b com.macslopper.RTL8192EEAirport
+    sudo ./install_native.sh load
+
+    sudo tools/native-stage.sh off          # full bring-up
+    tools/native-stage.sh status            # gate + last trace lines
+
+Stages, and what `start()` stops after:
 
     1 log only          2 corecapture      3 super::start
     4 pciInit           5 hwBringUp        6 WCL gate
     7 sky:1 attach      8 sky:2 IO80211    9 sky:3 BSD
    10 sky:5 start      11 watchdog/link   12 full
 
-Each stage needs a reboot to take effect (boot-args are read at boot), but
-the kext never needs restaging. `tools/native-stage.sh off` restores the
-full bring-up.
+`tools/native-bisect.sh` walks stages 1..12 in one run, unloading and
+reloading between them. Stage 1 is harmless (log only) and also proves the
+trace file works before any risky phase runs. If the machine reboots during
+the walk, do not rerun it: read `/var/tmp/rtl8192ee-native.log`.
 
-The only way to see them on this machine is a live kernel console, because
-IOLog is not in the unified log and `dmesg` needs root:
-
-    sudo dmesg -w
+The `rtlstage=N` boot-arg is still parsed as a fallback, for a machine whose
+boot loader does preserve it.
 
 Leave that running in one window, run the load in another, and the last
 breadcrumb on screen names the phase that hung. 0.12.3 contains the

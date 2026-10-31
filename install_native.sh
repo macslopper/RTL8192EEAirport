@@ -209,17 +209,22 @@ case "${1:-stage}" in
         ;;
     load)
         require_root load
-        stage_arg="$(nvram boot-args 2>/dev/null | sed -n 's/^boot-args[[:space:]]*//p' |
-            sed -n 's/.*rtlstage=\([0-9]*\).*/\1/p')"
-        echo "==> rtlstage=${stage_arg:-full} (boot-arg gate; see tools/native-stage.sh)"
+        gate="$(tr -d '[:space:]' < /var/tmp/rtl8192ee-stage 2>/dev/null || true)"
+        echo "==> stage gate: ${gate:-full (12)}  (file /var/tmp/rtl8192ee-stage)"
+        echo "==> previous trace (tail of /var/tmp/rtl8192ee-native.log):"
+        if [ -r /var/tmp/rtl8192ee-native.log ]; then
+            tail -12 /var/tmp/rtl8192ee-native.log | sed 's/^/    /'
+        else
+            echo "    (none)"
+        fi
         current="$(loaded_version)"
         if [ -n "$current" ]; then
-            if [ "$current" = "$VER" ]; then
-                echo "==> $BUNDLE_ID $VER is already loaded"
-                show_state
-                exit 0
-            fi
-            die "$BUNDLE_ID $current is loaded, expected $VER; run the staging flow"
+            # A start() that returned false still leaves the bundle in
+            # kextstat, and kmutil refuses to start it again until it is
+            # unloaded. Always unload first; this also reloads a running
+            # instance cleanly during a bisect.
+            echo "==> unloading $BUNDLE_ID $current before loading"
+            kmutil unload -b "$BUNDLE_ID" 2>&1 || true
         fi
         if ethernet_loaded; then
             echo "==> unloading Ethernet-mode $ETHERNET_ID first"
@@ -247,6 +252,13 @@ case "${1:-stage}" in
         require_root diag
         echo "==> boot-args: $(nvram boot-args 2>/dev/null |
             sed -n 's/^boot-args[[:space:]]*//p')"
+        echo "==> stage gate: $(tr -d '[:space:]' < /var/tmp/rtl8192ee-stage 2>/dev/null || echo 'full (12)')"
+        echo "==> native trace (/var/tmp/rtl8192ee-native.log):"
+        if [ -r /var/tmp/rtl8192ee-native.log ]; then
+            tail -40 /var/tmp/rtl8192ee-native.log | sed 's/^/    /'
+        else
+            echo "    (none)"
+        fi
         show_state
         dump_start_diagnostics
         ;;

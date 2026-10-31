@@ -25,8 +25,12 @@ extern const UInt32 gRTL8192EEFwLen;
 
 #ifdef RTL8192EE_NATIVE
 #define super IO80211Controller
+// NTRACE logs to IOLog and to /var/tmp/rtl8192ee-native.log, because IOLog
+// does not survive the reboot this machine does after a native load fault.
+#define NTRACE(...) RTL8192EENativeTrace(__VA_ARGS__)
 #else
 #define super IOEthernetController
+#define NTRACE(...) IOLog(__VA_ARGS__)
 #endif
 OSDefineMetaClassAndStructors(RTL8192EE, RTL8192EE_BASE);
 
@@ -43,8 +47,17 @@ static UInt32 gWpaRxTrace = 0;
 // ---------------------------------------------------------------------------
 
 bool RTL8192EE::init(OSDictionary *properties) {
+#ifdef RTL8192EE_NATIVE
+    // Start a fresh trace for this load. If the file contains only this
+    // header after a crash, the fault is in IO80211Controller::init().
+    RTL8192EENativeTraceReset();
+    NTRACE("RTL8192EEAirport: init:1 super begin");
+#endif
     if (!super::init(properties))
         return false;
+#ifdef RTL8192EE_NATIVE
+    NTRACE("RTL8192EEAirport: init:2 super ok");
+#endif
     fPciDevice      = nullptr;
     fBar0Map        = nullptr;
     fRegs           = nullptr;
@@ -180,9 +193,9 @@ IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
     if (!pci)
         return res;
 #ifdef RTL8192EE_NATIVE
-    IOLog("RTL8192EEAirport: probe match %04x:%04x score=%d\n",
-          pci->configRead16(kIOPCIConfigVendorID),
-          pci->configRead16(kIOPCIConfigDeviceID), score ? *score : -1);
+    NTRACE("RTL8192EEAirport: probe match %04x:%04x score=%d",
+           pci->configRead16(kIOPCIConfigVendorID),
+           pci->configRead16(kIOPCIConfigDeviceID), score ? *score : -1);
 #endif
     // Bump our probe score slightly so we win over any generic driver.
     if (score)
@@ -192,14 +205,15 @@ IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
 
 bool RTL8192EE::start(IOService *provider) {
 #ifdef RTL8192EE_NATIVE
-    // Numbered breadcrumbs: a load that hangs leaves no panic report on this
-    // machine, so the last line on a live "dmesg -w" is the only evidence of
-    // where start() stopped. Keep these cheap and unconditional.
-    IOLog("RTL8192EEAirport: start:1 begin\n");
+    // Numbered breadcrumbs. Each one also goes to
+    // /var/tmp/rtl8192ee-native.log (NTRACE): a fault here reboots this
+    // machine with no panic report and IOLog does not survive it. Keep these
+    // cheap and unconditional.
+    NTRACE("RTL8192EEAirport: start:1 begin\n");
     int stageLimit = nativeStageLimit();
-    IOLog("RTL8192EEAirport: stage limit %d\n", stageLimit);
+    NTRACE("RTL8192EEAirport: stage limit %d\n", stageLimit);
     if (stageLimit < 2) {
-        IOLog("RTL8192EEAirport: stage limit stops after start:1\n");
+        NTRACE("RTL8192EEAirport: stage limit stops after start:1\n");
         return false;
     }
     // IO80211Controller::start() builds its controller monitor and reporter
@@ -208,34 +222,34 @@ bool RTL8192EE::start(IOService *provider) {
     // IO80211WorkQueue fails addReporterLegend(), and either one makes
     // super::start() return false before the service registers.
     if (!nativeInitLogs()) {
-        IOLog("RTL8192EE: nativeInitLogs failed\n");
+        NTRACE("RTL8192EE: nativeInitLogs failed");
         return false;
     }
-    IOLog("RTL8192EEAirport: start:2 logs ready\n");
+    NTRACE("RTL8192EEAirport: start:2 logs ready\n");
     if (stageLimit < 3) {
-        IOLog("RTL8192EEAirport: stage limit stops after start:2\n");
+        NTRACE("RTL8192EEAirport: stage limit stops after start:2\n");
         nativeReleaseLogs();
         return false;
     }
 #endif
     if (!super::start(provider)) {
-        IOLog("RTL8192EE: super::start failed\n");
+        NTRACE("RTL8192EE: super::start failed");
 #ifdef RTL8192EE_NATIVE
         nativeReleaseLogs();
 #endif
         return false;
     }
 #ifdef RTL8192EE_NATIVE
-    IOLog("RTL8192EEAirport: start:3 super::start ok\n");
+    NTRACE("RTL8192EEAirport: start:3 super::start ok\n");
     if (stageLimit < 4) {
-        IOLog("RTL8192EEAirport: stage limit stops after start:3\n");
+        NTRACE("RTL8192EEAirport: stage limit stops after start:3\n");
         goto fail;
     }
 #endif
 
     fPciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (!fPciDevice) {
-        IOLog("RTL8192EE: provider is not IOPCIDevice\n");
+        NTRACE("RTL8192EE: provider is not IOPCIDevice");
         super::stop(provider);
         return false;
     }
@@ -246,13 +260,13 @@ bool RTL8192EE::start(IOService *provider) {
           fPciDevice->configRead16(kIOPCIConfigDeviceID));
 
     if (!pciInit()) {
-        IOLog("RTL8192EE: pciInit failed\n");
+        NTRACE("RTL8192EE: pciInit failed");
         goto fail;
     }
 #ifdef RTL8192EE_NATIVE
-    IOLog("RTL8192EEAirport: start:4 pciInit ok\n");
+    NTRACE("RTL8192EEAirport: start:4 pciInit ok\n");
     if (stageLimit < 5) {
-        IOLog("RTL8192EEAirport: stage limit stops after start:4\n");
+        NTRACE("RTL8192EEAirport: stage limit stops after start:4\n");
         goto fail;
     }
 #endif
@@ -261,13 +275,13 @@ bool RTL8192EE::start(IOService *provider) {
     IOLog("RTL8192EE: chip version raw 0x%04x\n", fChipVersion);
 
 #ifdef RTL8192EE_NATIVE
-    IOLog("RTL8192EEAirport: start:5 hwBringUp begin\n");
+    NTRACE("RTL8192EEAirport: start:5 hwBringUp begin\n");
 #endif
     hwBringUp();
 #ifdef RTL8192EE_NATIVE
-    IOLog("RTL8192EEAirport: start:6 hwBringUp done\n");
+    NTRACE("RTL8192EEAirport: start:6 hwBringUp done\n");
     if (stageLimit < 7) {
-        IOLog("RTL8192EEAirport: stage limit stops after start:6\n");
+        NTRACE("RTL8192EEAirport: stage limit stops after start:6\n");
         goto fail;
     }
 #endif
@@ -292,7 +306,7 @@ bool RTL8192EE::start(IOService *provider) {
         if (fNativeGate) {
             if (wq->addEventSource(fNativeGate) == kIOReturnSuccess) {
                 fNativeGate->enable();
-                IOLog("RTL8192EEAirport: native gate on IO80211 work queue\n");
+                NTRACE("RTL8192EEAirport: native gate on IO80211 work queue\n");
             } else {
                 fNativeGate->release();
                 fNativeGate = nullptr;
@@ -300,27 +314,27 @@ bool RTL8192EE::start(IOService *provider) {
         }
     }
     if (!fNativeGate)
-        IOLog("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
-    IOLog("RTL8192EEAirport: start:7 attach skywalk\n");
+        NTRACE("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
+    NTRACE("RTL8192EEAirport: start:7 attach skywalk\n");
     if (!nativeAttachSkywalk()) {
-        IOLog("RTL8192EE: nativeAttachSkywalk failed\n");
+        NTRACE("RTL8192EE: nativeAttachSkywalk failed");
         goto fail;
     }
-    IOLog("RTL8192EEAirport: start:8 skywalk attached\n");
+    NTRACE("RTL8192EEAirport: start:8 skywalk attached\n");
 #else
     if (!publishOurMediumDictionary()) {
-        IOLog("RTL8192EE: publishMediumDictionary failed\n");
+        NTRACE("RTL8192EE: publishMediumDictionary failed");
         goto fail;
     }
     if (!attachNetInterface()) {
-        IOLog("RTL8192EE: attachNetInterface failed\n");
+        NTRACE("RTL8192EE: attachNetInterface failed");
         goto fail;
     }
 #endif
 
     registerService();
 #ifdef RTL8192EE_NATIVE
-    IOLog("RTL8192EEAirport: start:9 registered\n");
+    NTRACE("RTL8192EEAirport: start:9 registered\n");
 #endif
     IOLog("RTL8192EE: started v0.11.0. Tables applied, radio tuned, passive listen on enable. "
           "Link stays DOWN until setdata.\n");
@@ -348,7 +362,7 @@ fail:
 }
 
 void RTL8192EE::stop(IOService *provider) {
-    IOLog("RTL8192EE: stop\n");
+    NTRACE("RTL8192EE: stop");
     maskInterrupts();
     // v0.9.3: quiesce the chip BEFORE freeing ring memory. Previously the
     // DMA engines kept running against the rings we were about to free, so
@@ -658,8 +672,9 @@ bool RTL8192EE::hwBringUp() {
     IOSleep(100);
 
     if (!chipPowerOn()) {
-        IOLog("RTL8192EE: chipPowerOn reported failure (continuing, link will stay down)\n");
+        NTRACE("RTL8192EE: chipPowerOn reported failure (continuing, link will stay down)");
     }
+    NTRACE("RTL8192EE: hw:1 power-on done");
 
     if (!fHasMac) {
         if (!readMacAddress()) {
@@ -675,18 +690,21 @@ bool RTL8192EE::hwBringUp() {
 
     fFirmwareLoaded = false;
     if (!downloadFirmware()) {
-        IOLog("RTL8192EE: firmware download FAILED - interface will attach but link stays down\n");
+        NTRACE("RTL8192EE: firmware download FAILED - interface will attach but link stays down");
     } else {
-        IOLog("RTL8192EE: firmware ready (fw ver %u)\n", fFwVersion);
+        NTRACE("RTL8192EE: firmware ready (fw ver %u)", fFwVersion);
     }
+    NTRACE("RTL8192EE: hw:2 firmware step done");
 
     // BB prologue (in rfEnable), MAC/BB/RF tables, then the final radio
     // tune, as in Linux.
     if (!rfEnable()) {
-        IOLog("RTL8192EE: rfEnable reported failure (continuing deaf, link stays down)\n");
+        NTRACE("RTL8192EE: rfEnable reported failure (continuing deaf, link stays down)");
     }
+    NTRACE("RTL8192EE: hw:3 rfEnable done");
     lltInit();
     hwConfigureMac();
+    NTRACE("RTL8192EE: hw:4 MAC configured");
     if (!macTables()) {
         IOLog("RTL8192EE: MAC tables failed (continuing)\n");
     }
@@ -697,6 +715,7 @@ bool RTL8192EE::hwBringUp() {
         IOLog("RTL8192EE: RF tables failed (continuing)\n");
     }
     rfFinishRadio();
+    NTRACE("RTL8192EE: hw:5 tables and radio tune done");
 
     if (!fTxRingMem || !fRxRingMem) {
         if (!allocDmaRings()) {
@@ -707,6 +726,7 @@ bool RTL8192EE::hwBringUp() {
         resetRxRing();
     }
     programDescriptorAddresses();
+    NTRACE("RTL8192EE: hw:6 DMA rings ready");
     if (!fInterruptSrc && !createInterruptSource()) {
         IOLog("RTL8192EE: interrupt source registration failed (continuing, polling only)\n");
     } else {
@@ -3823,7 +3843,7 @@ bool RTL8192EE::createWorkQueue() {
     if (!fNativeWorkQueue)
         return false;
     fWorkLoop = fNativeWorkQueue;
-    IOLog("RTL8192EEAirport: createWorkQueue ok\n");
+    NTRACE("RTL8192EEAirport: createWorkQueue ok\n");
     return true;
 }
 #endif
