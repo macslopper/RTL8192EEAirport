@@ -19,6 +19,8 @@
 #include <pexpert/pexpert.h>
 #include "RTL8192EEAirportInterface.hpp"
 
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOOutputQueue.h>
 #include <IOKit/IOCommandGate.h>
@@ -844,24 +846,20 @@ bool RTL8192EE::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
     return ret && fNativeLogPipe && fNativeDataPathPipe && fNativeSnapshotsPipe;
 }
 
-// --- file-backed trace and stage gate ------------------------------------
+// --- crash-surviving trace and stage gate --------------------------------
 // This machine does not keep a panic log: a native load reboots with no
 // panic-full report, no aapl,panic-info, and IOLog never reaches the unified
-// log, so a crash leaves no evidence at all. Write the breadcrumbs to a file
-// on the data volume instead; it survives the crash and the next boot can
-// read exactly where start() stopped.
+// log, so a crash leaves no evidence at all. The breadcrumbs therefore go to
+// a file on the data volume, which survives the crash.
 //
-// The same file supplies the rtlstage=N gate, so bisecting needs neither a
-// reboot nor a restaging: change the number, unload, load again. Boot-arg
-// rtlstage is still honoured as a fallback (OpenCore rewrites boot-args at
-// every boot on this machine, so it is not reliable).
-//
-// Both paths are spelled /private/var/... rather than /var/...: /var is a
-// symlink on this volume, and a lookup that does not follow it would make
-// every trace write fail silently. A missing trace must mean "the driver
-// never ran", never "the write did not resolve".
+// Two rules learned from the loads that left no trace at all:
+//   * no VFS call from init(). init() runs inside service matching, and a
+//     gate of 1 (log only) still crashed with no file. The trace file is
+//     opened only from start(), after super::start() has returned.
+//   * the gate is not a file either. It is read from the device tree
+//     /options node, which is exactly what "sudo nvram rtlstage=N" updates;
+//     that read is a memory lookup, not a vnode lookup.
 #define RTL_NATIVE_TRACE_PATH "/private/var/tmp/rtl8192ee-native.log"
-#define RTL_NATIVE_STAGE_PATH "/private/var/tmp/rtl8192ee-stage"
 
 static int rtlNativeWriteFile(const char *path, const char *data, int len) {
     vfs_context_t ctx = vfs_context_create(NULL);
@@ -890,39 +888,88 @@ static int rtlNativeWriteFile(const char *path, const char *data, int len) {
 #define RTL_NATIVE_TRACE_MAX 8192
 static char gNativeTraceBuf[RTL_NATIVE_TRACE_MAX];
 static int  gNativeTraceLen = 0;
+// Off until RTL8192EENativeTraceEnable() runs in start(): init() and the
+// matching path must not touch the VFS.
+static bool gNativeTraceFile = false;
 
-static int rtlNativeReadFile(const char *path, char *buf, int len) {
-    vfs_context_t ctx = vfs_context_create(NULL);
-    vnode_t vp = NULL;
-    errno_t err = vnode_open(path, O_RDONLY, 0, 0, &vp, ctx);
-    if (err != 0 || vp == NULL) {
-        vfs_context_rele(ctx);
-        return -1;
+// Decodes the gate value from the property bytes. "nvram rtlstage=5" stores
+// the ASCII byte '5'; OpenCore and typed NVRAM writers store a big-endian
+// integer instead, so accept both. A leading zero byte can only be a typed
+// integer: an ASCII number never starts with NUL, and reading 0x00000035 as
+// the ASCII digit '5' would silently turn stage 53 into stage 5.
+static bool rtlNativeParseGate(const unsigned char *p, unsigned int len,
+                               int *out) {
+    if (p == NULL || len == 0)
+        return false;
+    bool binaryWidth = (len == 1 || len == 2 || len == 4 || len == 8);
+    if (binaryWidth && p[0] == 0) {
+        unsigned long long val = 0;
+        for (unsigned int i = 0; i < len; i++)
+            val = (val << 8) | p[i];
+        if (val > 1000000ULL)
+            return false;
+        *out = (int)val;
+        return true;
     }
-    int resid = 0;
-    err = vn_rdwr(UIO_READ, vp, buf, len, 0, UIO_SYSSPACE, IO_NOCACHE,
-                  vfs_context_ucred(ctx), &resid, NULL);
-    vnode_close(vp, FREAD, ctx);
-    vfs_context_rele(ctx);
-    if (err != 0)
-        return -1;
-    return len - resid;
+    int v = 0;
+    bool digits = false;
+    bool printable = false;
+    for (unsigned int i = 0; i < len; i++) {
+        if (p[i] >= '0' && p[i] <= '9') {
+            v = v * 10 + (p[i] - '0');
+            digits = true;
+            if (v > 1000000)
+                break;
+        } else if (digits) {
+            break;
+        } else if (p[i] != ' ' && p[i] != '\t' && p[i] != 0) {
+            // Not an ASCII number: try the binary form below.
+            if (p[i] >= 0x20 && p[i] < 0x7F)
+                printable = true;
+            break;
+        }
+    }
+    if (digits) {
+        *out = v;
+        return true;
+    }
+    if (!printable && binaryWidth) {
+        unsigned long long val = 0;
+        for (unsigned int i = 0; i < len; i++)
+            val = (val << 8) | p[i];
+        if (val <= 1000000ULL) {
+            *out = (int)val;
+            return true;
+        }
+    }
+    return false;
 }
 
-static bool rtlNativeParseInt(const char *s, int *out) {
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
-        s++;
-    if (*s < '0' || *s > '9')
+// Reads an integer NVRAM variable from the device tree /options node. This is
+// the same node AppleEFINVRAM updates when the user runs "nvram name=value",
+// so the gate is runtime-settable without a reboot and without a file read.
+// The node is reached through the IORegistry, not the pexpert DTLookupEntry()
+// API: that API is not exported to kexts (kmutil reports it unresolved),
+// while IORegistryEntry::fromPath() is part of com.apple.kpi.iokit.
+// AppleEFINVRAM publishes a value as OSString when it is a known string
+// variable and as OSData otherwise, so both types are accepted.
+static bool rtlNativeOptionInt(const char *name, int *out) {
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options)
         return false;
-    int v = 0;
-    while (*s >= '0' && *s <= '9') {
-        v = v * 10 + (*s - '0');
-        s++;
-        if (v > 1000000)
-            break;
+    OSObject *prop = options->getProperty(name);
+    bool ok = false;
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        ok = rtlNativeParseGate(
+            (const unsigned char *)data->getBytesNoCopy(),
+            data->getLength(), out);
+    } else if (OSString *str = OSDynamicCast(OSString, prop)) {
+        const char *c = str->getCStringNoCopy();
+        ok = rtlNativeParseGate((const unsigned char *)c,
+                                c ? (unsigned int)strlen(c) : 0, out);
     }
-    *out = v;
-    return true;
+    options->release();
+    return ok;
 }
 
 void RTL8192EENativeTrace(const char *fmt, ...) {
@@ -950,11 +997,14 @@ void RTL8192EENativeTrace(const char *fmt, ...) {
     }
     memcpy(gNativeTraceBuf + gNativeTraceLen, line, (size_t)n);
     gNativeTraceLen += n;
-    rtlNativeWriteFile(RTL_NATIVE_TRACE_PATH, gNativeTraceBuf,
-                       gNativeTraceLen);
+    if (gNativeTraceFile)
+        rtlNativeWriteFile(RTL_NATIVE_TRACE_PATH, gNativeTraceBuf,
+                           gNativeTraceLen);
 }
 
 void RTL8192EENativeTraceReset() {
+    // Buffer only: init() runs in the matching path and must not touch the
+    // VFS. The file is created by RTL8192EENativeTraceEnable() in start().
     const char *header = "=== RTL8192EEAirport native load ===\n";
     int n = (int)strlen(header);
     if (n > RTL_NATIVE_TRACE_MAX)
@@ -962,51 +1012,48 @@ void RTL8192EENativeTraceReset() {
     memcpy(gNativeTraceBuf, header, (size_t)n);
     gNativeTraceLen = n;
     IOLog("%s", header);
+}
+
+// First VFS call of a load, made from start() after super::start() returned.
+// Until this runs, NTRACE only reaches IOLog.
+void RTL8192EENativeTraceEnable() {
+    gNativeTraceFile = true;
     rtlNativeWriteFile(RTL_NATIVE_TRACE_PATH, gNativeTraceBuf,
                        gNativeTraceLen);
 }
 
 // Called from the bundle's kmod_start (build-native.sh, kmod_info.c) before
-// any IOService instance exists. It proves the bundle linked and loaded even
-// when init() never runs: without it, a missing trace cannot distinguish "the
-// load crashed" from "the trace write never resolved".
+// any IOService instance exists. Since 0.12.6 it only resets the in-memory
+// trace and emits one IOLog line: the trace file is not opened before
+// start:4, so that the first VFS call of a load has its own checkpoint and
+// the evidence file is never the thing that decides whether a load crashed.
 extern "C" void RTL8192EEAirportKextLoadMarker(void) {
     RTL8192EENativeTraceReset();
-    RTL8192EENativeTrace("RTL8192EEAirport: kmod_start reached, bundle linked");
+    IOLog("RTL8192EEAirport: kmod_start reached, bundle linked\n");
 }
 
 int RTL8192EE::nativeStageLimit() {
-    char buf[32];
-    int n = rtlNativeReadFile(RTL_NATIVE_STAGE_PATH, buf, sizeof(buf) - 1);
-    if (n > 0) {
-        buf[n] = '\0';
-        int stage = 0;
-        if (rtlNativeParseInt(buf, &stage)) {
-            if (stage < 0)
-                stage = 0;
-            if (stage > 12)
-                stage = 12;
-            RTL8192EENativeTrace("RTL8192EEAirport: stage limit %d from %s",
-                                 stage, RTL_NATIVE_STAGE_PATH);
-            return stage;
-        }
-    }
     int stage = 0;
-    if (PE_parse_boot_argn("rtlstage", &stage, sizeof(stage))) {
-        if (stage < 0)
-            stage = 0;
-        if (stage > 12)
-            stage = 12;
-        RTL8192EENativeTrace("RTL8192EEAirport: stage limit %d from boot-arg",
-                             stage);
-        return stage;
+    const char *source = "safe default";
+    if (rtlNativeOptionInt("rtlstage", &stage)) {
+        source = "NVRAM rtlstage";
+    } else if (PE_parse_boot_argn("rtlstage", &stage, sizeof(stage))) {
+        source = "boot-arg";
+    } else {
+        stage = 0;
     }
     // No gate anywhere means the safest gate, never the full path: a load
-    // nobody prepared (a stray kmutil load, a gate file lost with /var/tmp)
-    // must stop before the hardware, not crash the machine.
-    RTL8192EENativeTrace("RTL8192EEAirport: stage limit 0 (safe default, no %s)",
-                         RTL_NATIVE_STAGE_PATH);
-    return 0;
+    // nobody prepared must stop before the hardware, not crash the machine.
+    // An out-of-range value is treated the same way rather than clamped up
+    // to the full bring-up, so a corrupted or mistyped gate cannot turn a
+    // gated load into a hardware run.
+    if (stage < 0 || stage > 13) {
+        IOLog("RTL8192EEAirport: gate %d out of range 0..13 from %s, using 0\n",
+              stage, source);
+        stage = 0;
+    }
+    IOLog("RTL8192EEAirport: stage limit %d from %s\n", stage, source);
+    return stage;
 }
 
 bool RTL8192EE::nativeInitLogs() {
@@ -1302,7 +1349,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:1 attached\n");
-    if (nativeStageLimit() < 9) {
+    if (nativeStageLimit() < 10) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:1\n");
         return false;
     }
@@ -1311,7 +1358,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:2 IO80211 attachInterface ok\n");
-    if (nativeStageLimit() < 10) {
+    if (nativeStageLimit() < 11) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:2\n");
         return false;
     }
@@ -1340,7 +1387,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:3 BSD interface attached\n");
-    if (nativeStageLimit() < 11) {
+    if (nativeStageLimit() < 12) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:3\n");
         return false;
     }
@@ -1380,7 +1427,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:5 skywalk start ok\n");
-    if (nativeStageLimit() < 12) {
+    if (nativeStageLimit() < 13) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:5\n");
         return false;
     }

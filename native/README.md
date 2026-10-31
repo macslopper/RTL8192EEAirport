@@ -225,60 +225,117 @@ corecapture/Skywalk setup:
     logs:a work queue ... logs:h snapshot reporter ok
     start:2 logs ready
     start:3 super::start ok
-    start:4 pciInit ok
-    start:5/6 hwBringUp
-    start:7/8 attach skywalk   (sky:1..5 inside)
-    start:9 registered
+    start:4 trace file enabled
+    start:5 pciInit ok
+    start:6/7 hwBringUp
+    start:8 gate ready
+    start:9/10 attach skywalk   (sky:1..5 inside)
+    start:11 registered
 
 On this machine the breadcrumbs are not enough on their own: the kernel
 reboots with no panic report, and `IOLog` does not reach the unified log, so
 `dmesg` from the next boot has nothing. The native build therefore writes
 every breadcrumb to a file that survives the crash:
 
-    /var/tmp/rtl8192ee-native.log
+    /private/var/tmp/rtl8192ee-native.log
 
 The file is rewritten from an in-memory copy on every line (a complete
-prefix survives a mid-write fault) and truncated at the start of each load,
-so after a crash its last line names the phase that faulted.
+prefix survives a mid-write fault). It is not opened before start:4: the
+buffer collects the `init()`, probe and early `start()` lines first, and the
+first VFS call of the load writes all of them at once. A trace therefore
+always starts at `=== RTL8192EEAirport native load ===` and its last line
+names the phase that faulted; a *missing* trace means the load died before
+start:4.
 
-The same build reads its bisect gate from a file, not from the boot-arg:
+The same build reads its bisect gate from NVRAM, through the device tree
+`/options` node — no file, no VFS call, so it is safe in `init()`:
 
-    /private/var/tmp/rtl8192ee-stage      one integer, 0..12
-
-OpenCore rewrites `boot-args` from `config.plist` at every boot on this
-machine, so a runtime `nvram boot-args=... rtlstage=N` is discarded on the
-next start. The file gate needs neither a reboot nor a restaging:
-
-    sudo tools/native-stage.sh 6            # stop after checkpoint 6
+    sudo nvram rtlstage=6                   # stop after checkpoint 6
     sudo kmutil unload -b com.macslopper.RTL8192EEAirport
     sudo ./install_native.sh load
 
-    sudo tools/native-stage.sh full         # 12, full bring-up
-    sudo tools/native-stage.sh safe         # 0, load only
+    sudo tools/native-stage.sh full         # 13, full bring-up
+    sudo tools/native-stage.sh safe         # 0, load only (deletes the gate)
     tools/native-stage.sh status            # gate, last attempt, last trace
+
+`nvram` sets the property on `/options` live, so a gate change needs neither a
+reboot nor a restaging. The variable is read with
+`IORegistryEntry::fromPath("/options", gIODTPlane)`: the pexpert
+`DTLookupEntry()` API is not exported to kexts, so kmutil would reject a load
+that used it. `tools/native-stage.sh status` prints whether the kernel can
+see the variable at all.
+
+OpenCore rewrites `boot-args` from `config.plist` at every boot on this
+machine, so a runtime `nvram boot-args=... rtlstage=N` is discarded on the
+next start; `rtlstage=N` in `boot-args` is still parsed as a fallback for a
+machine whose boot loader does preserve it.
 
 Stage N stops after checkpoint N:
 
      0 load/link only, init() returns false before IO80211Controller::init()
      1 IO80211Controller::init() ok, before probe()/start()
      2 start() entry (log only)      3 corecapture pipes/reporter
-     4 IO80211Controller::start()    5 PCI bring-up (pciInit)
-     6 radio bring-up (hwBringUp)    7 WCL command gate
-     8 sky:1 attach                  9 sky:2 IO80211 attachInterface
-    10 sky:3 BSD attach             11 sky:5 skywalk start
-    12 full bring-up
+     4 IO80211Controller::start()    5 trace file opened (first VFS call)
+     6 PCI bring-up (pciInit)        7 radio bring-up (hwBringUp)
+     8 WCL command gate              9 sky:1 attach
+    10 sky:2 IO80211 attachInterface 11 sky:3 BSD attach
+    12 sky:5 skywalk start           13 full bring-up
 
-There is no "off": a missing gate file means stage 0. 0.12.4 treated a
-missing file as the full bring-up, so a load after `native-stage.sh off` went
-straight at the hardware; 0.12.5 makes the unprepared load harmless instead.
+There is no "off": a missing variable means stage 0. 0.12.4 treated a
+missing gate as the full bring-up, so a load after `native-stage.sh off` went
+straight at the hardware; 0.12.5 made the unprepared load harmless instead.
+0.12.6 also treats an out-of-range value (14, or a mistyped 99) as stage 0
+rather than clamping up to the full bring-up, so a corrupted gate cannot turn
+a gated load into a hardware run.
 
-`tools/native-bisect.sh` walks stages 0..12 in one run, unloading and
-reloading between them. Stage 0 is harmless and also proves the trace file
-works before any risky checkpoint runs. If the machine reboots during the
-walk, do not rerun it: read `/private/var/tmp/rtl8192ee-native.log`.
+`tools/native-bisect.sh` walks stages 0..13 in one run, unloading and
+reloading between them. If the machine reboots during the walk, do not rerun
+it: read `/private/var/tmp/rtl8192ee-native.log` and the last-attempt file.
 
-The `rtlstage=N` boot-arg is still parsed as a fallback, for a machine whose
-boot loader does preserve it.
+## 0.12.6: the stage-1 crash, and no VFS before start:4
+
+The last live attempt was 0.12.4 — the build still in the AuxKC; 0.12.5 was
+committed but never staged. At phase 1 it rebooted the machine and left no
+trace. In 0.12.4 `init()` wrote the trace to `/var/tmp/rtl8192ee-native.log`
+and `start()` read the gate from `/var/tmp/rtl8192ee-stage`, so that one gate
+contained three suspects at once: the trace write, the gate read and
+`IO80211Controller::init()`. A load that leaves no file cannot exclude any of
+them, and 0.12.5 would have made it worse by reading the gate file inside
+`init()` itself.
+
+0.12.6 separates them:
+
+* **No VFS before start:4.** `init()` reads the gate from NVRAM through the
+  device tree `/options` node (an IORegistry lookup, no vnode), and the trace
+  buffer stays in memory until `start:4` opens the file. A crash in
+  `init()`/probe/early `start()` can therefore no longer be the driver's own
+  trace or gate I/O.
+* **start:4 is the first VFS call, at its own checkpoint.** If the machine
+  dies there, the file write is the fault, not the superclass init or the
+  hardware.
+* **Stages renumbered 0..13** to make room for that checkpoint. Stage 0 is
+  now the gate lookup alone, stage 1 adds `IO80211Controller::init()`. The
+  gate is `nvram rtlstage=N` (ASCII or big-endian integer, OSData or
+  OSString), and `tools/native-stage.sh`, `tools/native-bisect.sh` and
+  `install_native.sh` all read the same variable.
+* The gate is resolved with `IORegistryEntry::fromPath("/options",
+  gIODTPlane)`. The pexpert `DTLookupEntry()` call used in the first draft of
+  this revision links but does not resolve: kmutil lists it as unexported, so
+  the load would have failed with "could not find a kext which exports this
+  symbol".
+* The `kmod_start` marker is IOLog-only again: `IOLog` is not persisted on
+  this machine, so a missing trace no longer distinguishes "never loaded"
+  from "crashed before start:4". The attempt file that
+  `install_native.sh load` writes *before* loading covers that gap.
+
+What the next loads now prove, one gate at a time: stage 0 that the gate
+lookup and the bundle load are harmless; stage 1 that `IO80211Controller::init()`
+survives; stage 5 that the first VFS write survives. A crash at stage 1 is
+therefore the superclass init, not the trace or the gate. Stages 0 and 1
+write no trace by design (no VFS yet), so the evidence there is
+`/private/var/tmp/rtl8192ee-attempt.txt` plus the machine surviving.
+
+## 0.12.5: the 12:23 crash left no trace at all
 
 ## 0.12.5: the 12:23 crash left no trace at all
 

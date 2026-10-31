@@ -38,13 +38,23 @@ STAGE="$PWD/build-native/RTL8192EEAirport.kext"
 KEXT="$PWD/RTL8192EEAirport.kext"
 AUXKC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' native/Info.plist 2>/dev/null || echo "?")"
-# The driver's own evidence channel: a gate, a crash-surviving trace, and the
-# record of the last load attempt. All three live on the data volume.
-STAGE_FILE="/private/var/tmp/rtl8192ee-stage"
+# The driver's own evidence channel: an NVRAM gate (read through the device
+# tree, no file I/O), a crash-surviving trace, and the record of the last
+# load attempt.
+NVRAM_VAR=rtlstage
 TRACE_FILE="/private/var/tmp/rtl8192ee-native.log"
 ATTEMPT_FILE="/private/var/tmp/rtl8192ee-attempt.txt"
 
 die() { echo "error: $*" >&2; exit 1; }
+
+# The gate lives in NVRAM; the driver reads it through the device tree.
+# "nvram name" prints "name<TAB>value", so strip the name, not just spaces.
+gate_value() {
+    local v
+    v="$(nvram "$NVRAM_VAR" 2>/dev/null |
+         sed -n "s/^$NVRAM_VAR[[:space:]]*//p" | tr -d '[:space:]')"
+    echo "${v:-0}"
+}
 
 require_root() {
     [ "$(id -u)" -eq 0 ] || die "run as root (sudo $0 ${1:-}) or through an admin prompt"
@@ -67,7 +77,7 @@ ethernet_loaded() {
 show_state() {
     echo "==> kextstat:"
     kextstat 2>/dev/null | grep -E "$BUNDLE_ID|$ETHERNET_ID" || echo "    (none loaded)"
-    echo "==> stage gate: $(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || echo '0 safe default (no file)')"
+    echo "==> stage gate: $(gate_value) (nvram $NVRAM_VAR)"
     echo "==> native trace (tail of $TRACE_FILE):"
     if [ -r "$TRACE_FILE" ]; then
         tail -8 "$TRACE_FILE" | sed 's/^/    /'
@@ -115,9 +125,12 @@ load_from_auxkc() {
     # Record the attempt before the kernel can die: if the machine reboots
     # here, this file is the proof that the load ran and at which gate.
     local gate
-    gate="$(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || true)"
+    gate="$(gate_value)"
+    # Drop the previous trace at the same moment. A stale file would look
+    # like a fresh one after a crash below start:4, which writes no trace.
+    rm -f "$TRACE_FILE" 2>/dev/null || true
     printf 'attempt %s uid=%s gate=%s bundle=%s\n' \
-        "$(date '+%F %T')" "$(id -u)" "${gate:-0 (no file)}" "$VER" \
+        "$(date '+%F %T')" "$(id -u)" "$gate" "$VER" \
         > "$ATTEMPT_FILE" 2>/dev/null || true
     kmutil load -z -v -b "$BUNDLE_ID"
     local rc=$?
@@ -127,8 +140,8 @@ load_from_auxkc() {
     kmutil load -z -v -P "$PERSONALITY" -b "$BUNDLE_ID" || true
     # Gates 0 and 1 stop in init() by design: the bundle is loaded, but no
     # instance exists to publish a controller. Do not call that a failure.
-    if [ "${gate:-0}" -lt 2 ] 2>/dev/null; then
-        echo "==> gate ${gate:-0}: load-only, init() stops before probe by design"
+    if [ "$gate" -lt 2 ] 2>/dev/null; then
+        echo "==> gate $gate: load-only, init() stops before probe by design"
         return 0
     fi
     # kextstat lists the bundle even when start() failed, so the useful
@@ -242,8 +255,8 @@ case "${1:-stage}" in
         ;;
     load)
         require_root load
-        gate="$(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || true)"
-        echo "==> stage gate: ${gate:-0 safe default (no file)}  (file $STAGE_FILE)"
+        gate="$(gate_value)"
+        echo "==> stage gate: $gate  (nvram $NVRAM_VAR)"
         if [ -r "$ATTEMPT_FILE" ]; then
             echo "==> last load attempt:"
             sed 's/^/    /' "$ATTEMPT_FILE"
@@ -289,7 +302,7 @@ case "${1:-stage}" in
         require_root diag
         echo "==> boot-args: $(nvram boot-args 2>/dev/null |
             sed -n 's/^boot-args[[:space:]]*//p')"
-        echo "==> stage gate: $(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || echo '0 safe default (no file)')"
+        echo "==> stage gate: $(gate_value)  (nvram $NVRAM_VAR)"
         if [ -r "$ATTEMPT_FILE" ]; then
             echo "==> last load attempt:"
             sed 's/^/    /' "$ATTEMPT_FILE"

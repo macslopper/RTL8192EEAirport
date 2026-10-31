@@ -2,50 +2,61 @@
 # Set the rtlstage gate for the native RTL8192EEAirport kext.
 #
 # This machine does not keep a panic log: a faulty native load reboots with no
-# panic report, and IOLog does not reach the unified log. The driver therefore
-# reads its gate from a file on the data volume, which survives the crash and
-# can be changed without a reboot or a restaging:
+# panic report, and IOLog does not reach the unified log. The driver reads its
+# gate from NVRAM, which the kernel sees through the device tree /options node:
 #
-#   /private/var/tmp/rtl8192ee-stage   one integer, read at every init()/start()
+#     sudo nvram rtlstage=N          (delete: sudo nvram -d rtlstage)
 #
-# Stage N stops after checkpoint N. There is no "off": a missing gate file
-# means stage 0, the load-only gate that cannot touch the hardware. A gate
-# file lost with /var/tmp can therefore never turn a stray load into a crash.
+# No file, no VFS call, no reboot and no restaging: change the value, unload,
+# load again. There is no "off": a missing value means stage 0, the load-only
+# gate that cannot touch the hardware.
+#
+# Stage N stops after checkpoint N:
 #
 #   0   load/link only: init() returns false before IO80211Controller::init()
 #   1   IO80211Controller::init() ok, then stop before probe()/start()
 #   2   start() entry, log only
 #   3   + corecapture pipes and fault reporter
 #   4   + IO80211Controller::start()
-#   5   + PCI bring-up (pciInit)
-#   6   + radio bring-up (hwBringUp)
-#   7   + WCL command gate, before the skywalk attach
-#   8   + skywalk interface attached (sky:1)
-#   9   + IO80211 attachInterface (sky:2)
-#  10   + BSD interface attached (sky:3)
-#  11   + skywalk start (sky:5)
-#  12   full bring-up
+#   5   + trace file opened (first VFS call), then stop
+#   6   + PCI bring-up (pciInit)
+#   7   + radio bring-up (hwBringUp)
+#   8   + WCL command gate, before the skywalk attach
+#   9   + skywalk interface attached (sky:1)
+#  10   + IO80211 attachInterface (sky:2)
+#  11   + BSD interface attached (sky:3)
+#  12   + skywalk start (sky:5)
+#  13   full bring-up
 #
-# The driver also rewrites its breadcrumbs to
+# From stage 5 on the driver rewrites its breadcrumbs to
 #   /private/var/tmp/rtl8192ee-native.log
-# at every load, so after a crash the last line names the checkpoint that
-# faulted. A missing trace after a load means the driver never ran at all.
+# at every checkpoint, so after a crash the last line names the checkpoint
+# that faulted. Before stage 5 there is deliberately no file I/O at all.
 #
-# Usage: sudo tools/native-stage.sh N      # stop after checkpoint N (0..12)
-#        sudo tools/native-stage.sh full   # same as 12
-#        sudo tools/native-stage.sh safe   # remove the file (stage 0)
+# Usage: sudo tools/native-stage.sh N      # stop after checkpoint N (0..13)
+#        sudo tools/native-stage.sh full   # same as 13
+#        sudo tools/native-stage.sh safe   # delete the gate (stage 0)
 #        tools/native-stage.sh status      # show gate and last trace lines
 set -u
 
-STAGE_FILE=/private/var/tmp/rtl8192ee-stage
 TRACE_FILE=/private/var/tmp/rtl8192ee-native.log
 ATTEMPT_FILE=/private/var/tmp/rtl8192ee-attempt.txt
+NVRAM_VAR=rtlstage
 
 show_status() {
-    if [ -r "$STAGE_FILE" ]; then
-        echo "gate: $(tr -d '[:space:]' < "$STAGE_FILE") ($STAGE_FILE)"
+    local gate
+    # "nvram name" prints "name<TAB>value".
+    gate="$(nvram "$NVRAM_VAR" 2>/dev/null |
+            sed -n "s/^$NVRAM_VAR[[:space:]]*//p" | tr -d '[:space:]')"
+    if [ -n "$gate" ]; then
+        echo "gate: $gate (nvram $NVRAM_VAR)"
     else
-        echo "gate: 0 safe default (no $STAGE_FILE)"
+        echo "gate: 0 safe default (no nvram $NVRAM_VAR)"
+    fi
+    if ioreg -p IODeviceTree -n options -r 2>/dev/null | grep -q "\"$NVRAM_VAR\""; then
+        echo "device tree: $NVRAM_VAR visible to the kernel"
+    else
+        echo "device tree: $NVRAM_VAR NOT visible (the driver will see stage 0)"
     fi
     if [ -r "$ATTEMPT_FILE" ]; then
         echo "last load attempt:"
@@ -62,9 +73,12 @@ show_status() {
 }
 
 write_gate() {
-    printf '%s\n' "$1" > "$STAGE_FILE"
-    chmod 0644 "$STAGE_FILE"
-    echo "gate: $1 ($STAGE_FILE)"
+    nvram "$NVRAM_VAR=$1" || exit 1
+    echo "gate: $1 (nvram $NVRAM_VAR)"
+    if ! ioreg -p IODeviceTree -n options -r 2>/dev/null | grep -q "\"$NVRAM_VAR\""; then
+        echo "warning: the device tree does not show $NVRAM_VAR yet;" >&2
+        echo "         the driver reads /options, so it may still see stage 0." >&2
+    fi
     echo "No reboot needed: unload and load again, e.g."
     echo "    sudo kmutil unload -b com.macslopper.RTL8192EEAirport"
     echo "    sudo ./install_native.sh load"
@@ -84,23 +98,23 @@ fi
 
 case "$arg" in
     safe|off)
-        rm -f "$STAGE_FILE"
-        echo "gate: 0 safe default (removed $STAGE_FILE)"
+        nvram -d "$NVRAM_VAR" 2>/dev/null || true
+        echo "gate: 0 safe default (deleted nvram $NVRAM_VAR)"
         echo "The next load stops before IO80211Controller::init()."
         exit 0
         ;;
     full)
-        write_gate 12
+        write_gate 13
         exit 0
         ;;
     *[!0-9]*)
-        echo "usage: sudo $0 N|full|safe   (N = 0..12)" >&2
+        echo "usage: sudo $0 N|full|safe   (N = 0..13)" >&2
         exit 2
         ;;
 esac
 
-if [ "$arg" -lt 0 ] || [ "$arg" -gt 12 ]; then
-    echo "error: N must be 0..12 (12 is full bring-up, 0 is load-only)" >&2
+if [ "$arg" -lt 0 ] || [ "$arg" -gt 13 ]; then
+    echo "error: N must be 0..13 (13 is full bring-up, 0 is load-only)" >&2
     exit 2
 fi
 

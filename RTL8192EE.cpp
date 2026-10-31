@@ -221,13 +221,13 @@ IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
 bool RTL8192EE::start(IOService *provider) {
 #ifdef RTL8192EE_NATIVE
     // Numbered breadcrumbs. Each one also goes to
-    // /var/tmp/rtl8192ee-native.log (NTRACE): a fault here reboots this
-    // machine with no panic report and IOLog does not survive it. Keep these
-    // cheap and unconditional.
+    // /private/var/tmp/rtl8192ee-native.log (NTRACE) once start:4 has enabled
+    // the file: a fault here reboots this machine with no panic report and
+    // IOLog does not survive it. Keep these cheap and unconditional.
     NTRACE("RTL8192EEAirport: start:1 begin\n");
     int stageLimit = nativeStageLimit();
     NTRACE("RTL8192EEAirport: stage limit %d\n", stageLimit);
-    // Stage N stops after checkpoint N; stage 12 is the full bring-up.
+    // Stage N stops after checkpoint N; stage 13 is the full bring-up.
     if (stageLimit < 3) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:1\n");
         return false;
@@ -261,6 +261,14 @@ bool RTL8192EE::start(IOService *provider) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:3\n");
         goto fail;
     }
+    // First VFS call of the load. Kept at its own checkpoint: if the machine
+    // dies here, the file write is the fault, not the hardware.
+    RTL8192EENativeTraceEnable();
+    NTRACE("RTL8192EEAirport: start:4 trace to file enabled\n");
+    if (stageLimit < 6) {
+        NTRACE("RTL8192EEAirport: stage limit stops after start:4\n");
+        goto fail;
+    }
 #endif
 
     fPciDevice = OSDynamicCast(IOPCIDevice, provider);
@@ -280,9 +288,9 @@ bool RTL8192EE::start(IOService *provider) {
         goto fail;
     }
 #ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:4 pciInit ok\n");
-    if (stageLimit < 6) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:4\n");
+    NTRACE("RTL8192EEAirport: start:5 pciInit ok\n");
+    if (stageLimit < 7) {
+        NTRACE("RTL8192EEAirport: stage limit stops after start:5\n");
         goto fail;
     }
 #endif
@@ -291,13 +299,13 @@ bool RTL8192EE::start(IOService *provider) {
     IOLog("RTL8192EE: chip version raw 0x%04x\n", fChipVersion);
 
 #ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:5 hwBringUp begin\n");
+    NTRACE("RTL8192EEAirport: start:6 hwBringUp begin\n");
 #endif
     hwBringUp();
 #ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:6 hwBringUp done\n");
-    if (stageLimit < 7) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:6\n");
+    NTRACE("RTL8192EEAirport: start:7 hwBringUp done\n");
+    if (stageLimit < 8) {
+        NTRACE("RTL8192EEAirport: stage limit stops after start:7\n");
         goto fail;
     }
 #endif
@@ -331,17 +339,17 @@ bool RTL8192EE::start(IOService *provider) {
     }
     if (!fNativeGate)
         NTRACE("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
-    NTRACE("RTL8192EEAirport: start:7 gate ready\n");
-    if (stageLimit < 8) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:7\n");
+    NTRACE("RTL8192EEAirport: start:8 gate ready\n");
+    if (stageLimit < 9) {
+        NTRACE("RTL8192EEAirport: stage limit stops after start:8\n");
         goto fail;
     }
-    NTRACE("RTL8192EEAirport: start:8 attach skywalk\n");
+    NTRACE("RTL8192EEAirport: start:9 attach skywalk\n");
     if (!nativeAttachSkywalk()) {
         NTRACE("RTL8192EE: nativeAttachSkywalk failed");
         goto fail;
     }
-    NTRACE("RTL8192EEAirport: start:9 skywalk attached\n");
+    NTRACE("RTL8192EEAirport: start:10 skywalk attached\n");
 #else
     if (!publishOurMediumDictionary()) {
         NTRACE("RTL8192EE: publishMediumDictionary failed");
@@ -355,7 +363,7 @@ bool RTL8192EE::start(IOService *provider) {
 
     registerService();
 #ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:10 registered\n");
+    NTRACE("RTL8192EEAirport: start:11 registered\n");
 #endif
     IOLog("RTL8192EE: started v0.11.0. Tables applied, radio tuned, passive listen on enable. "
           "Link stays DOWN until setdata.\n");
