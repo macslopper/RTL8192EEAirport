@@ -187,6 +187,29 @@ IO80211Controller ioreg subtree, the interface list and the last two minutes
 of `airportd` IO80211 logging. `sudo ./install_native.sh diag` prints the same
 evidence read-only, so a boot can be diagnosed without staging anything again.
 
+## 2026-10-31 work-loop unification (likely instant-panic fix)
+
+Comparing this driver with the upstream macOS 26 WCL controller
+(`laobamac/itlwm` main branch, whose headers are byte-identical to
+`native/include/Airport/macOS26`) found one structural difference that can
+panic the machine during `IO80211Controller::start()`:
+
+* Upstream overrides `getWorkLoop()` to return the `IO80211WorkQueue` it
+  created earlier, and `createWorkQueue()` to answer with that same object.
+  The base WCL code calls `commandSleep`, `commandWakeup`,
+  `enableAllInterrupts` and `disableAllInterrupts` through `getWorkLoop()`;
+  those are vtable slots that exist only on `IO80211WorkQueue`.
+* This driver returned the plain `IOWorkLoop` used by the Ethernet
+  personality. Those calls then dispatched into unrelated `IOWorkLoop`
+  slots, which is exactly the kind of fault that reboots the machine with
+  no panic report.
+
+The native build now creates one `IO80211WorkQueue` in `createWorkLoop()`,
+returns it from both `getWorkLoop()` and `getWorkQueue()`, and answers
+`createWorkQueue()` with it. `nativeInitLogs()` reuses that queue instead of
+making a second one, and the data path (interrupt source, output queue,
+beacon timer) runs on it as upstream does.
+
 ## 2026-10-31 load hang: no panic, so breadcrumbs instead of guesses
 
 `sudo ./install_native.sh load` with 0.12.2 made the machine restart, but
@@ -206,6 +229,19 @@ corecapture/Skywalk setup:
     start:5/6 hwBringUp
     start:7/8 attach skywalk   (sky:1..5 inside)
     start:9 registered
+
+For a machine that cannot read the console at all, `tools/native-stage.sh N`
+sets an `rtlstage=N` boot-arg that makes `start()` stop after phase N, so
+crash / no-crash alone localizes the fault:
+
+    1 log only          2 corecapture      3 super::start
+    4 pciInit           5 hwBringUp        6 WCL gate
+    7 sky:1 attach      8 sky:2 IO80211    9 sky:3 BSD
+   10 sky:5 start      11 watchdog/link   12 full
+
+Each stage needs a reboot to take effect (boot-args are read at boot), but
+the kext never needs restaging. `tools/native-stage.sh off` restores the
+full bring-up.
 
 The only way to see them on this machine is a live kernel console, because
 IOLog is not in the unified log and `dmesg` needs root:

@@ -196,6 +196,12 @@ bool RTL8192EE::start(IOService *provider) {
     // machine, so the last line on a live "dmesg -w" is the only evidence of
     // where start() stopped. Keep these cheap and unconditional.
     IOLog("RTL8192EEAirport: start:1 begin\n");
+    int stageLimit = nativeStageLimit();
+    IOLog("RTL8192EEAirport: stage limit %d\n", stageLimit);
+    if (stageLimit < 2) {
+        IOLog("RTL8192EEAirport: stage limit stops after start:1\n");
+        return false;
+    }
     // IO80211Controller::start() builds its controller monitor and reporter
     // legend through getLogger() and getWorkQueue(). Both must already
     // exist: a null logger fails IO80211ControllerMonitor and a null
@@ -206,6 +212,11 @@ bool RTL8192EE::start(IOService *provider) {
         return false;
     }
     IOLog("RTL8192EEAirport: start:2 logs ready\n");
+    if (stageLimit < 3) {
+        IOLog("RTL8192EEAirport: stage limit stops after start:2\n");
+        nativeReleaseLogs();
+        return false;
+    }
 #endif
     if (!super::start(provider)) {
         IOLog("RTL8192EE: super::start failed\n");
@@ -216,6 +227,10 @@ bool RTL8192EE::start(IOService *provider) {
     }
 #ifdef RTL8192EE_NATIVE
     IOLog("RTL8192EEAirport: start:3 super::start ok\n");
+    if (stageLimit < 4) {
+        IOLog("RTL8192EEAirport: stage limit stops after start:3\n");
+        goto fail;
+    }
 #endif
 
     fPciDevice = OSDynamicCast(IOPCIDevice, provider);
@@ -236,6 +251,10 @@ bool RTL8192EE::start(IOService *provider) {
     }
 #ifdef RTL8192EE_NATIVE
     IOLog("RTL8192EEAirport: start:4 pciInit ok\n");
+    if (stageLimit < 5) {
+        IOLog("RTL8192EEAirport: stage limit stops after start:4\n");
+        goto fail;
+    }
 #endif
 
     fChipVersion = readChipVersion();
@@ -247,6 +266,10 @@ bool RTL8192EE::start(IOService *provider) {
     hwBringUp();
 #ifdef RTL8192EE_NATIVE
     IOLog("RTL8192EEAirport: start:6 hwBringUp done\n");
+    if (stageLimit < 7) {
+        IOLog("RTL8192EEAirport: stage limit stops after start:6\n");
+        goto fail;
+    }
 #endif
 
 #ifdef RTL8192EE_NATIVE
@@ -3766,13 +3789,44 @@ void RTL8192EE::fillDebug(RTL8192EEDebug *d) {
 // ---------------------------------------------------------------------------
 
 bool RTL8192EE::createWorkLoop() {
+#ifdef RTL8192EE_NATIVE
+    // One work queue serves both the base's WCL machinery and our data path.
+    // Creating a separate IOWorkLoop here (as the Ethernet build does) makes
+    // getWorkLoop() return an object whose vtable lacks IO80211WorkQueue's
+    // commandSleep/commandWakeup/enableAllInterrupts slots, which the base
+    // calls during start().
+    if (!fNativeWorkQueue)
+        fNativeWorkQueue = IO80211WorkQueue::workQueue();
+    fWorkLoop = fNativeWorkQueue;
+    return fNativeWorkQueue != nullptr;
+#else
     fWorkLoop = IOWorkLoop::workLoop();
     return (fWorkLoop != nullptr);
+#endif
 }
 
 IOWorkLoop *RTL8192EE::getWorkLoop() const {
+#ifdef RTL8192EE_NATIVE
+    return fNativeWorkQueue ? (IOWorkLoop *)fNativeWorkQueue : fWorkLoop;
+#else
     return fWorkLoop;
+#endif
 }
+
+#ifdef RTL8192EE_NATIVE
+bool RTL8192EE::createWorkQueue() {
+    // IO80211Controller::start() asks for a work queue and fails if this
+    // returns false; the reference driver answers with the queue it created
+    // earlier rather than letting the base build a second one.
+    if (!fNativeWorkQueue)
+        fNativeWorkQueue = IO80211WorkQueue::workQueue();
+    if (!fNativeWorkQueue)
+        return false;
+    fWorkLoop = fNativeWorkQueue;
+    IOLog("RTL8192EEAirport: createWorkQueue ok\n");
+    return true;
+}
+#endif
 
 IOOutputQueue *RTL8192EE::createOutputQueue() {
     // v0.10.14: without an output queue the interface calls outputPacket()

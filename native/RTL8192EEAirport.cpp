@@ -16,6 +16,7 @@
 //
 
 #include "RTL8192EE.h"
+#include <pexpert/pexpert.h>
 #include "RTL8192EEAirportInterface.hpp"
 
 #include <IOKit/network/IOEthernetInterface.h>
@@ -836,6 +837,22 @@ bool RTL8192EE::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
     return ret && fNativeLogPipe && fNativeDataPathPipe && fNativeSnapshotsPipe;
 }
 
+int RTL8192EE::nativeStageLimit() {
+    // Boot-arg bisect for a machine that cannot keep a panic log: load with
+    // rtlstage=N and start() stops after phase N. 12 (or no argument) is the
+    // full bring-up. Set it with:
+    //   sudo nvram boot-args="$(nvram boot-args | sed 's/rtlstage=[0-9]*//g') rtlstage=7"
+    // then reboot, load, and observe only crash / no-crash.
+    int stage = 12;
+    if (!PE_parse_boot_argn("rtlstage", &stage, sizeof(stage)))
+        return 12;
+    if (stage < 0)
+        stage = 0;
+    if (stage > 12)
+        stage = 12;
+    return stage;
+}
+
 bool RTL8192EE::nativeInitLogs() {
     // IO80211Controller::start() needs both of these before it runs:
     //   getLogger()    -> IO80211ControllerMonitor::initWithControllerAndProvider
@@ -847,11 +864,15 @@ bool RTL8192EE::nativeInitLogs() {
     // The reference driver creates an IO80211WorkQueue and a corecapture
     // log pipe/stream in start() before calling super::start().
     IOLog("RTL8192EEAirport: logs:a work queue\n");
-    fNativeWorkQueue = IO80211WorkQueue::workQueue();
+    // createWorkLoop() normally created this already; reuse it so the base,
+    // the corecapture reporter and the data path share one queue.
+    if (!fNativeWorkQueue)
+        fNativeWorkQueue = IO80211WorkQueue::workQueue();
     if (!fNativeWorkQueue) {
         IOLog("RTL8192EEAirport: IO80211WorkQueue::workQueue failed\n");
         return false;
     }
+    fWorkLoop = fNativeWorkQueue;
     IOLog("RTL8192EEAirport: logs:b work queue ok\n");
 
     // Keep each CCPipeOptions/CCStreamOptions in its own small frame. A
@@ -1125,11 +1146,19 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     IOLog("RTL8192EEAirport: sky:1 attached\n");
+    if (nativeStageLimit() < 8) {
+        IOLog("RTL8192EEAirport: stage limit stops after sky:1\n");
+        return false;
+    }
     if (!attachInterface(fAirIf, this)) {
         IOLog("RTL8192EEAirport: IO80211 attachInterface failed\n");
         return false;
     }
     IOLog("RTL8192EEAirport: sky:2 IO80211 attachInterface ok\n");
+    if (nativeStageLimit() < 9) {
+        IOLog("RTL8192EEAirport: stage limit stops after sky:2\n");
+        return false;
+    }
 
     // The native personality advertises an 802.11 medium so IONetworkStack
     // and the Wi-Fi UI treat this as a wireless interface.
@@ -1155,6 +1184,10 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     IOLog("RTL8192EEAirport: sky:3 BSD interface attached\n");
+    if (nativeStageLimit() < 10) {
+        IOLog("RTL8192EEAirport: stage limit stops after sky:3\n");
+        return false;
+    }
     fEthIf = OSDynamicCast(IOEthernetInterface, fNetIf);
 
     IOSkywalkEthernetInterface::RegistrationInfo registInfo;
@@ -1191,6 +1224,10 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     IOLog("RTL8192EEAirport: sky:5 skywalk start ok\n");
+    if (nativeStageLimit() < 11) {
+        IOLog("RTL8192EEAirport: stage limit stops after sky:5\n");
+        return false;
+    }
 
     setProperty("built-in", kOSBooleanTrue);
     setProperty("IONetworkRootType", "airport");

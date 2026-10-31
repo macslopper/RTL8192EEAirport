@@ -209,6 +209,9 @@ case "${1:-stage}" in
         ;;
     load)
         require_root load
+        stage_arg="$(nvram boot-args 2>/dev/null | sed -n 's/^boot-args[[:space:]]*//p' |
+            sed -n 's/.*rtlstage=\([0-9]*\).*/\1/p')"
+        echo "==> rtlstage=${stage_arg:-full} (boot-arg gate; see tools/native-stage.sh)"
         current="$(loaded_version)"
         if [ -n "$current" ]; then
             if [ "$current" = "$VER" ]; then
@@ -242,6 +245,8 @@ case "${1:-stage}" in
         # Read-only evidence dump; run after any reboot to see where start()
         # stopped without staging anything again.
         require_root diag
+        echo "==> boot-args: $(nvram boot-args 2>/dev/null |
+            sed -n 's/^boot-args[[:space:]]*//p')"
         show_state
         dump_start_diagnostics
         ;;

@@ -486,6 +486,11 @@ public:
     virtual IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *iface,
                                        apple80211_debug_command *data) APPLE_KEXT_OVERRIDE;
     virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
+    // The macOS 26 WCL base calls commandSleep/commandWakeup/
+    // enableAllInterrupts through getWorkLoop(); those slots only exist on
+    // IO80211WorkQueue, so getWorkLoop() (declared above) returns that
+    // object in the native build instead of a plain IOWorkLoop.
+    virtual bool     createWorkQueue() APPLE_KEXT_OVERRIDE;
     virtual IO80211WorkQueue *getWorkQueue() const APPLE_KEXT_OVERRIDE;
     virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
     virtual bool     getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
@@ -496,6 +501,9 @@ public:
     IOCommandGate *  getNativeGate() const { return fNativeGate; }
 
     // Native request helpers (RTL8192EEAirport.cpp).
+    // rtlstage=N boot-arg bisect: each start() phase stops at stage N so a
+    // crash can be attributed without a readable panic log. 12 = full.
+    int              nativeStageLimit();
     bool             nativeInitLogs();
     bool             nativeCreateLogPipe();
     bool             nativeCreateDataPathPipe();
