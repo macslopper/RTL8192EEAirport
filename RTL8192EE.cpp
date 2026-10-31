@@ -179,6 +179,11 @@ IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci)
         return res;
+#ifdef RTL8192EE_NATIVE
+    IOLog("RTL8192EEAirport: probe match %04x:%04x score=%d\n",
+          pci->configRead16(kIOPCIConfigVendorID),
+          pci->configRead16(kIOPCIConfigDeviceID), score ? *score : -1);
+#endif
     // Bump our probe score slightly so we win over any generic driver.
     if (score)
         *score += 100;
@@ -187,6 +192,10 @@ IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
 
 bool RTL8192EE::start(IOService *provider) {
 #ifdef RTL8192EE_NATIVE
+    // Numbered breadcrumbs: a load that hangs leaves no panic report on this
+    // machine, so the last line on a live "dmesg -w" is the only evidence of
+    // where start() stopped. Keep these cheap and unconditional.
+    IOLog("RTL8192EEAirport: start:1 begin\n");
     // IO80211Controller::start() builds its controller monitor and reporter
     // legend through getLogger() and getWorkQueue(). Both must already
     // exist: a null logger fails IO80211ControllerMonitor and a null
@@ -196,6 +205,7 @@ bool RTL8192EE::start(IOService *provider) {
         IOLog("RTL8192EE: nativeInitLogs failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: start:2 logs ready\n");
 #endif
     if (!super::start(provider)) {
         IOLog("RTL8192EE: super::start failed\n");
@@ -204,6 +214,9 @@ bool RTL8192EE::start(IOService *provider) {
 #endif
         return false;
     }
+#ifdef RTL8192EE_NATIVE
+    IOLog("RTL8192EEAirport: start:3 super::start ok\n");
+#endif
 
     fPciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (!fPciDevice) {
@@ -221,11 +234,20 @@ bool RTL8192EE::start(IOService *provider) {
         IOLog("RTL8192EE: pciInit failed\n");
         goto fail;
     }
+#ifdef RTL8192EE_NATIVE
+    IOLog("RTL8192EEAirport: start:4 pciInit ok\n");
+#endif
 
     fChipVersion = readChipVersion();
     IOLog("RTL8192EE: chip version raw 0x%04x\n", fChipVersion);
 
+#ifdef RTL8192EE_NATIVE
+    IOLog("RTL8192EEAirport: start:5 hwBringUp begin\n");
+#endif
     hwBringUp();
+#ifdef RTL8192EE_NATIVE
+    IOLog("RTL8192EEAirport: start:6 hwBringUp done\n");
+#endif
 
 #ifdef RTL8192EE_NATIVE
     fAirIf = nullptr;
@@ -256,10 +278,12 @@ bool RTL8192EE::start(IOService *provider) {
     }
     if (!fNativeGate)
         IOLog("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
+    IOLog("RTL8192EEAirport: start:7 attach skywalk\n");
     if (!nativeAttachSkywalk()) {
         IOLog("RTL8192EE: nativeAttachSkywalk failed\n");
         goto fail;
     }
+    IOLog("RTL8192EEAirport: start:8 skywalk attached\n");
 #else
     if (!publishOurMediumDictionary()) {
         IOLog("RTL8192EE: publishMediumDictionary failed\n");
@@ -272,6 +296,9 @@ bool RTL8192EE::start(IOService *provider) {
 #endif
 
     registerService();
+#ifdef RTL8192EE_NATIVE
+    IOLog("RTL8192EEAirport: start:9 registered\n");
+#endif
     IOLog("RTL8192EE: started v0.11.0. Tables applied, radio tuned, passive listen on enable. "
           "Link stays DOWN until setdata.\n");
     return true;

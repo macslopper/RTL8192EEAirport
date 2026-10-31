@@ -846,11 +846,13 @@ bool RTL8192EE::nativeInitLogs() {
     //                     null.
     // The reference driver creates an IO80211WorkQueue and a corecapture
     // log pipe/stream in start() before calling super::start().
+    IOLog("RTL8192EEAirport: logs:a work queue\n");
     fNativeWorkQueue = IO80211WorkQueue::workQueue();
     if (!fNativeWorkQueue) {
         IOLog("RTL8192EEAirport: IO80211WorkQueue::workQueue failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: logs:b work queue ok\n");
 
     // Keep each CCPipeOptions/CCStreamOptions in its own small frame. A
     // single function holding all of them exceeds the 4 KB x86_64 stack
@@ -858,12 +860,18 @@ bool RTL8192EE::nativeInitLogs() {
     // ___chkstk_darwin; that symbol is a weak import in the kernel and
     // kmutil refuses to stage a kext "Has weak references but does not test
     // for them".
+    IOLog("RTL8192EEAirport: logs:c log pipe\n");
     if (!nativeCreateLogPipe())
         return false;
+    IOLog("RTL8192EEAirport: logs:d log pipe ok\n");
+    IOLog("RTL8192EEAirport: logs:e datapath pipe\n");
     if (!nativeCreateDataPathPipe())
         return false;
+    IOLog("RTL8192EEAirport: logs:f datapath pipe ok\n");
+    IOLog("RTL8192EEAirport: logs:g snapshot reporter\n");
     if (!nativeCreateSnapshotReporter())
         return false;
+    IOLog("RTL8192EEAirport: logs:h snapshot reporter ok\n");
 
     IOLog("RTL8192EEAirport: log pipe, fault reporter and IO80211 work queue ready\n");
     return true;
@@ -886,6 +894,7 @@ bool RTL8192EE::nativeCreateLogPipe() {
     pipeOptions.file_options = 0;
     pipeOptions.log_policy = 0;
 
+    IOLog("RTL8192EEAirport: logs:c1 CCPipe create\n");
     fNativeLogPipe = CCPipe::withOwnerNameCapacity(
         this, "com.macslopper.RTL8192EEAirport", "DriverLogs", &pipeOptions);
     if (!fNativeLogPipe) {
@@ -895,12 +904,14 @@ bool RTL8192EE::nativeCreateLogPipe() {
     // The factory only initializes the pipe; startPipe() creates its event
     // sources. Qualify the native method, as the reference does: the
     // legacy CCPipe header describes a different vtable layout.
+    IOLog("RTL8192EEAirport: logs:c2 startPipe\n");
     fNativeLogPipeStarted = fNativeLogPipe->CCPipe::startPipe();
     if (!fNativeLogPipeStarted) {
         IOLog("RTL8192EEAirport: CCPipe startPipe failed\n");
         return false;
     }
 
+    IOLog("RTL8192EEAirport: logs:c3 CCLogStream create\n");
     CCStreamOptions logOptions = {};
     CCStream *logger =
         CCStream::withPipeAndName(fNativeLogPipe, "RTL8192EE", &logOptions);
@@ -980,6 +991,7 @@ bool RTL8192EE::nativeCreateSnapshotReporter() {
         return false;
     }
 
+    IOLog("RTL8192EEAirport: logs:g1 fault stream\n");
     CCStreamOptions faultOptions = {};
     faultOptions.stream_type = 1;
     faultOptions.console_level = 0xFFFFFFFFFFFFFFFFULL;
@@ -990,12 +1002,14 @@ bool RTL8192EE::nativeCreateSnapshotReporter() {
         IOLog("RTL8192EEAirport: fault stream create failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: logs:g2 CCFaultReporter\n");
     fNativeCoreFaultReporter = CCFaultReporter::withStreamWorkloop(
         dataStream, fNativeWorkQueue);
     if (!fNativeCoreFaultReporter) {
         IOLog("RTL8192EEAirport: CCFaultReporter create failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: logs:g3 IO80211FaultReporter\n");
     fNativeFaultReporter =
         IO80211FaultReporter::allocWithParams(fNativeCoreFaultReporter);
     if (!OSDynamicCast(CommonFaultReporter, fNativeFaultReporter)) {
@@ -1110,10 +1124,12 @@ bool RTL8192EE::nativeAttachSkywalk() {
         IOLog("RTL8192EEAirport: skywalk attach failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: sky:1 attached\n");
     if (!attachInterface(fAirIf, this)) {
         IOLog("RTL8192EEAirport: IO80211 attachInterface failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: sky:2 IO80211 attachInterface ok\n");
 
     // The native personality advertises an 802.11 medium so IONetworkStack
     // and the Wi-Fi UI treat this as a wireless interface.
@@ -1138,6 +1154,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         IOLog("RTL8192EEAirport: BSD attachInterface failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: sky:3 BSD interface attached\n");
     fEthIf = OSDynamicCast(IOEthernetInterface, fNetIf);
 
     IOSkywalkEthernetInterface::RegistrationInfo registInfo;
@@ -1168,10 +1185,12 @@ bool RTL8192EE::nativeAttachSkywalk() {
     // Defer the BSD attach so we can finish wiring the registration info;
     // start() then triggers attachToDataLinkLayer() on our wrapper.
     fAirIf->deferBSDAttach(true);
+    IOLog("RTL8192EEAirport: sky:4 skywalk start begin\n");
     if (!fAirIf->start(this)) {
         IOLog("RTL8192EEAirport: skywalk start failed\n");
         return false;
     }
+    IOLog("RTL8192EEAirport: sky:5 skywalk start ok\n");
 
     setProperty("built-in", kOSBooleanTrue);
     setProperty("IONetworkRootType", "airport");

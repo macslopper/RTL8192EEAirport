@@ -187,6 +187,35 @@ IO80211Controller ioreg subtree, the interface list and the last two minutes
 of `airportd` IO80211 logging. `sudo ./install_native.sh diag` prints the same
 evidence read-only, so a boot can be diagnosed without staging anything again.
 
+## 2026-10-31 load hang: no panic, so breadcrumbs instead of guesses
+
+`sudo ./install_native.sh load` with 0.12.2 made the machine restart, but
+nothing was recorded: `/Library/Logs/DiagnosticReports` has no
+`panic-full-*` report, NVRAM has no `aapl,panic-info`, and DumpPanic logged
+`found previous shutdown cause 5` followed by `no core file data found` and
+`DumpPanic processed 0 files`. A panic that leaves no report on this
+Hackintosh is indistinguishable from a hang, so the next build writes
+numbered `IOLog` breadcrumbs at every phase of `start()` and of the
+corecapture/Skywalk setup:
+
+    start:1 begin
+    logs:a work queue ... logs:h snapshot reporter ok
+    start:2 logs ready
+    start:3 super::start ok
+    start:4 pciInit ok
+    start:5/6 hwBringUp
+    start:7/8 attach skywalk   (sky:1..5 inside)
+    start:9 registered
+
+The only way to see them on this machine is a live kernel console, because
+IOLog is not in the unified log and `dmesg` needs root:
+
+    sudo dmesg -w
+
+Leave that running in one window, run the load in another, and the last
+breadcrumb on screen names the phase that hung. 0.12.3 contains the
+breadcrumbs; it must be staged and rebooted before it can be loaded.
+
 If staging fails, `kmutil log show` is readable without root and contains the
 real reason. The first assisted attempt failed there with
 `Failed to bind '__ZN11IOPCIDevice9metaClassE' ... could not find a kext which
