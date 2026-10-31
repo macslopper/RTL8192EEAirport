@@ -49,14 +49,29 @@ static UInt32 gWpaRxTrace = 0;
 bool RTL8192EE::init(OSDictionary *properties) {
 #ifdef RTL8192EE_NATIVE
     // Start a fresh trace for this load. If the file contains only this
-    // header after a crash, the fault is in IO80211Controller::init().
+    // header after a crash, the fault is at bundle load or in
+    // IO80211Controller::init().
     RTL8192EENativeTraceReset();
-    NTRACE("RTL8192EEAirport: init:1 super begin");
+    int stageLimit = nativeStageLimit();
+    NTRACE("RTL8192EEAirport: init:0 stage %d", stageLimit);
+    // Stage 0 proves the bundle links and loads and nothing else: no
+    // IO80211 superclass call, no instance, no probe, no hardware.
+    if (stageLimit < 1) {
+        NTRACE("RTL8192EEAirport: init:0 load-only, super::init skipped");
+        return false;
+    }
 #endif
     if (!super::init(properties))
         return false;
 #ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: init:2 super ok");
+    NTRACE("RTL8192EEAirport: init:1 super ok");
+    // Stage 1 proves IO80211Controller::init() itself and stops before
+    // probe()/start() can touch the controller.
+    if (stageLimit < 2) {
+        NTRACE("RTL8192EEAirport: init:2 stage %d stops before probe",
+               stageLimit);
+        return false;
+    }
 #endif
     fPciDevice      = nullptr;
     fBar0Map        = nullptr;
@@ -212,7 +227,8 @@ bool RTL8192EE::start(IOService *provider) {
     NTRACE("RTL8192EEAirport: start:1 begin\n");
     int stageLimit = nativeStageLimit();
     NTRACE("RTL8192EEAirport: stage limit %d\n", stageLimit);
-    if (stageLimit < 2) {
+    // Stage N stops after checkpoint N; stage 12 is the full bring-up.
+    if (stageLimit < 3) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:1\n");
         return false;
     }
@@ -226,7 +242,7 @@ bool RTL8192EE::start(IOService *provider) {
         return false;
     }
     NTRACE("RTL8192EEAirport: start:2 logs ready\n");
-    if (stageLimit < 3) {
+    if (stageLimit < 4) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:2\n");
         nativeReleaseLogs();
         return false;
@@ -241,7 +257,7 @@ bool RTL8192EE::start(IOService *provider) {
     }
 #ifdef RTL8192EE_NATIVE
     NTRACE("RTL8192EEAirport: start:3 super::start ok\n");
-    if (stageLimit < 4) {
+    if (stageLimit < 5) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:3\n");
         goto fail;
     }
@@ -265,7 +281,7 @@ bool RTL8192EE::start(IOService *provider) {
     }
 #ifdef RTL8192EE_NATIVE
     NTRACE("RTL8192EEAirport: start:4 pciInit ok\n");
-    if (stageLimit < 5) {
+    if (stageLimit < 6) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:4\n");
         goto fail;
     }
@@ -315,12 +331,17 @@ bool RTL8192EE::start(IOService *provider) {
     }
     if (!fNativeGate)
         NTRACE("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
-    NTRACE("RTL8192EEAirport: start:7 attach skywalk\n");
+    NTRACE("RTL8192EEAirport: start:7 gate ready\n");
+    if (stageLimit < 8) {
+        NTRACE("RTL8192EEAirport: stage limit stops after start:7\n");
+        goto fail;
+    }
+    NTRACE("RTL8192EEAirport: start:8 attach skywalk\n");
     if (!nativeAttachSkywalk()) {
         NTRACE("RTL8192EE: nativeAttachSkywalk failed");
         goto fail;
     }
-    NTRACE("RTL8192EEAirport: start:8 skywalk attached\n");
+    NTRACE("RTL8192EEAirport: start:9 skywalk attached\n");
 #else
     if (!publishOurMediumDictionary()) {
         NTRACE("RTL8192EE: publishMediumDictionary failed");
@@ -334,7 +355,7 @@ bool RTL8192EE::start(IOService *provider) {
 
     registerService();
 #ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:9 registered\n");
+    NTRACE("RTL8192EEAirport: start:10 registered\n");
 #endif
     IOLog("RTL8192EE: started v0.11.0. Tables applied, radio tuned, passive listen on enable. "
           "Link stays DOWN until setdata.\n");

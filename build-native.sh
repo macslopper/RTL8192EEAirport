@@ -70,8 +70,13 @@ cat > "$BUILD/kmod_info.c" <<EOF
 kern_return_t RTL8192EEAirport_kmod_start(kmod_info_t *ki, void *data);
 kern_return_t RTL8192EEAirport_kmod_stop(kmod_info_t *ki, void *data);
 
+/* Proves the bundle linked and loaded before any IOService instance exists;
+   see native/RTL8192EEAirport.cpp. */
+extern void RTL8192EEAirportKextLoadMarker(void);
+
 kern_return_t RTL8192EEAirport_kmod_start(kmod_info_t *ki, void *data) {
     (void)ki; (void)data;
+    RTL8192EEAirportKextLoadMarker();
     return KERN_SUCCESS;
 }
 

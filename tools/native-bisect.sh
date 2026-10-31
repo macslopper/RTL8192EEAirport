@@ -1,30 +1,33 @@
 #!/bin/bash
-# Walk the native start() phases without rebooting, stopping at the first one
-# that crashes the machine.
+# Walk the native init()/start() checkpoints without rebooting, stopping at
+# the first one that crashes the machine.
 #
-# The driver reads /var/tmp/rtl8192ee-stage at start() and stops after that
-# phase; it also writes /var/tmp/rtl8192ee-native.log (truncated per load), so
-# after a crash the last line of that file names the phase that faulted.
+# The driver reads /private/var/tmp/rtl8192ee-stage at init()/start() and
+# stops after that checkpoint; it also rewrites
+# /private/var/tmp/rtl8192ee-native.log (truncated per load), so after a crash
+# the last line of that file names the checkpoint that faulted.
 #
-# Stage 1 is deliberately harmless (log only, no corecapture, no
-# IO80211Controller::start). It also proves the trace file works before any
-# risky phase runs; if the file is missing afterwards, the script stops.
+# Stage 0 is deliberately harmless: the bundle links and loads, init() returns
+# false before IO80211Controller::init(), and nothing touches the hardware. It
+# also proves the trace file works before any risky checkpoint runs; if the
+# file is missing afterwards, the script stops.
 #
-# Usage: sudo tools/native-bisect.sh [first-stage]
+# Usage: sudo tools/native-bisect.sh [first-stage]     (0..12, default 0)
 # If the machine reboots during the run, do NOT rerun the script: read
-#     cat /var/tmp/rtl8192ee-native.log
+#     cat /private/var/tmp/rtl8192ee-native.log
 # and report its last lines.
 set -u
 
-STAGE_FILE=/var/tmp/rtl8192ee-stage
-TRACE_FILE=/var/tmp/rtl8192ee-native.log
+STAGE_FILE=/private/var/tmp/rtl8192ee-stage
+TRACE_FILE=/private/var/tmp/rtl8192ee-native.log
+LOAD_DIR=/private/var/tmp
 BUNDLE_ID=com.macslopper.RTL8192EEAirport
 FORCE=0
 if [ "${1:-}" = "--force" ]; then
     FORCE=1
     shift
 fi
-START="${1:-1}"
+START="${1:-0}"
 
 if [ "$(id -u)" != "0" ]; then
     echo "error: run as root (sudo $0 $*)" >&2
@@ -36,7 +39,7 @@ fi
 if [ -r "$TRACE_FILE" ] && [ "$FORCE" = 0 ]; then
     last="$(tail -1 "$TRACE_FILE")"
     case "$last" in
-        *"stage limit stops"*|*"start:9 registered"*)
+        *"stage limit stops"*|*"stops before probe"*|*"load-only"*|*"start:10 registered"*)
             ;;
         *)
             echo "!! the last trace line does not look like a finished load:"
@@ -64,15 +67,16 @@ for n in $(seq "$START" 12); do
     echo
     echo "=== stage $n ==="
     kmutil unload -b "$BUNDLE_ID" >/dev/null 2>&1 || true
-    kmutil load -z -v -b "$BUNDLE_ID" > "/var/tmp/rtl8192ee-load-$n.txt" 2>&1 || true
+    kmutil load -z -v -b "$BUNDLE_ID" > "$LOAD_DIR/rtl8192ee-load-$n.txt" 2>&1 || true
     grep -E "RTL8192EE|IO80211|error|failed|Error" \
-        "/var/tmp/rtl8192ee-load-$n.txt" | tail -20 || true
+        "$LOAD_DIR/rtl8192ee-load-$n.txt" | tail -20 || true
     if kextstat 2>/dev/null | grep -q "$BUNDLE_ID"; then
         echo "=== stage $n: kext registered ==="
         if ioreg -r -c IO80211Controller -l 2>/dev/null | grep -q "IO80211"; then
             echo "=== stage $n: IO80211Controller is attached; full start reached ==="
-            rm -f "$STAGE_FILE"
-            echo "gate removed: next load is the full bring-up"
+            printf '12\n' > "$STAGE_FILE"
+            chmod 0644 "$STAGE_FILE"
+            echo "gate left at 12: the next load is the full bring-up"
             ifconfig -l 2>/dev/null
             exit 0
         fi
@@ -80,12 +84,13 @@ for n in $(seq "$START" 12); do
     else
         echo "=== stage $n: load returned without a registered kext (start() stopped cleanly) ==="
     fi
-    if [ "$n" -eq 1 ]; then
+    if [ "$n" -eq "$START" ]; then
         if [ ! -s "$TRACE_FILE" ]; then
             echo
             echo "!! the driver did not write $TRACE_FILE."
             echo "!! Stop here: without the trace a crash would leave no evidence."
-            echo "!! Report this output; the next step is an NVRAM-based gate."
+            echo "!! The load itself is proven safe (the machine survived it), so"
+            echo "!! the driver never reached init(): report this output."
             exit 3
         fi
         echo "trace mechanism works; continuing"
@@ -97,5 +102,6 @@ echo
 echo "=== all stages loaded without attaching a controller ==="
 echo "=== last trace ==="
 tail -30 "$TRACE_FILE" 2>/dev/null | sed 's/^/    /'
-rm -f "$STAGE_FILE"
+printf '0\n' > "$STAGE_FILE"
+chmod 0644 "$STAGE_FILE"
 exit 1

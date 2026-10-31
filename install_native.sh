@@ -38,6 +38,11 @@ STAGE="$PWD/build-native/RTL8192EEAirport.kext"
 KEXT="$PWD/RTL8192EEAirport.kext"
 AUXKC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' native/Info.plist 2>/dev/null || echo "?")"
+# The driver's own evidence channel: a gate, a crash-surviving trace, and the
+# record of the last load attempt. All three live on the data volume.
+STAGE_FILE="/private/var/tmp/rtl8192ee-stage"
+TRACE_FILE="/private/var/tmp/rtl8192ee-native.log"
+ATTEMPT_FILE="/private/var/tmp/rtl8192ee-attempt.txt"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -62,6 +67,13 @@ ethernet_loaded() {
 show_state() {
     echo "==> kextstat:"
     kextstat 2>/dev/null | grep -E "$BUNDLE_ID|$ETHERNET_ID" || echo "    (none loaded)"
+    echo "==> stage gate: $(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || echo '0 safe default (no file)')"
+    echo "==> native trace (tail of $TRACE_FILE):"
+    if [ -r "$TRACE_FILE" ]; then
+        tail -8 "$TRACE_FILE" | sed 's/^/    /'
+    else
+        echo "    (none: the driver never reached init())"
+    fi
     echo "==> airportd view:"
     if [ -x /usr/sbin/networksetup ]; then
         /usr/sbin/networksetup -listallhardwareports 2>/dev/null | \
@@ -100,8 +112,25 @@ controller_present() {
 
 load_from_auxkc() {
     echo "==> loading from the AuxKC (no second reboot needed)"
-    kmutil load -z -v -b "$BUNDLE_ID" || return 1
+    # Record the attempt before the kernel can die: if the machine reboots
+    # here, this file is the proof that the load ran and at which gate.
+    local gate
+    gate="$(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || true)"
+    printf 'attempt %s uid=%s gate=%s bundle=%s\n' \
+        "$(date '+%F %T')" "$(id -u)" "${gate:-0 (no file)}" "$VER" \
+        > "$ATTEMPT_FILE" 2>/dev/null || true
+    kmutil load -z -v -b "$BUNDLE_ID"
+    local rc=$?
+    printf 'kmutil load exit=%d at %s\n' "$rc" "$(date '+%F %T')" \
+        >> "$ATTEMPT_FILE" 2>/dev/null || true
+    [ "$rc" -eq 0 ] || return 1
     kmutil load -z -v -P "$PERSONALITY" -b "$BUNDLE_ID" || true
+    # Gates 0 and 1 stop in init() by design: the bundle is loaded, but no
+    # instance exists to publish a controller. Do not call that a failure.
+    if [ "${gate:-0}" -lt 2 ] 2>/dev/null; then
+        echo "==> gate ${gate:-0}: load-only, init() stops before probe by design"
+        return 0
+    fi
     # kextstat lists the bundle even when start() failed, so the useful
     # signal is a live IO80211Controller object; give the probe/start path a
     # moment to publish enX before deciding.
@@ -213,11 +242,15 @@ case "${1:-stage}" in
         ;;
     load)
         require_root load
-        gate="$(tr -d '[:space:]' < /var/tmp/rtl8192ee-stage 2>/dev/null || true)"
-        echo "==> stage gate: ${gate:-full (12)}  (file /var/tmp/rtl8192ee-stage)"
-        echo "==> previous trace (tail of /var/tmp/rtl8192ee-native.log):"
-        if [ -r /var/tmp/rtl8192ee-native.log ]; then
-            tail -12 /var/tmp/rtl8192ee-native.log | sed 's/^/    /'
+        gate="$(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || true)"
+        echo "==> stage gate: ${gate:-0 safe default (no file)}  (file $STAGE_FILE)"
+        if [ -r "$ATTEMPT_FILE" ]; then
+            echo "==> last load attempt:"
+            sed 's/^/    /' "$ATTEMPT_FILE"
+        fi
+        echo "==> previous trace (tail of $TRACE_FILE):"
+        if [ -r "$TRACE_FILE" ]; then
+            tail -12 "$TRACE_FILE" | sed 's/^/    /'
         else
             echo "    (none)"
         fi
@@ -256,12 +289,18 @@ case "${1:-stage}" in
         require_root diag
         echo "==> boot-args: $(nvram boot-args 2>/dev/null |
             sed -n 's/^boot-args[[:space:]]*//p')"
-        echo "==> stage gate: $(tr -d '[:space:]' < /var/tmp/rtl8192ee-stage 2>/dev/null || echo 'full (12)')"
-        echo "==> native trace (/var/tmp/rtl8192ee-native.log):"
-        if [ -r /var/tmp/rtl8192ee-native.log ]; then
-            tail -40 /var/tmp/rtl8192ee-native.log | sed 's/^/    /'
+        echo "==> stage gate: $(tr -d '[:space:]' < "$STAGE_FILE" 2>/dev/null || echo '0 safe default (no file)')"
+        if [ -r "$ATTEMPT_FILE" ]; then
+            echo "==> last load attempt:"
+            sed 's/^/    /' "$ATTEMPT_FILE"
         else
-            echo "    (none)"
+            echo "==> last load attempt: (none at $ATTEMPT_FILE)"
+        fi
+        echo "==> native trace ($TRACE_FILE):"
+        if [ -r "$TRACE_FILE" ]; then
+            tail -40 "$TRACE_FILE" | sed 's/^/    /'
+        else
+            echo "    (none: the driver never reached init())"
         fi
         show_state
         dump_start_diagnostics

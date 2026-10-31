@@ -853,11 +853,15 @@ bool RTL8192EE::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
 //
 // The same file supplies the rtlstage=N gate, so bisecting needs neither a
 // reboot nor a restaging: change the number, unload, load again. Boot-arg
-// rtlstage is still honoured as a fallback, and NVRAM rtlstage as a second
-// fallback (OpenCore rewrites boot-args at every boot on this machine, so the
-// boot-arg alone is not reliable).
-#define RTL_NATIVE_TRACE_PATH "/var/tmp/rtl8192ee-native.log"
-#define RTL_NATIVE_STAGE_PATH "/var/tmp/rtl8192ee-stage"
+// rtlstage is still honoured as a fallback (OpenCore rewrites boot-args at
+// every boot on this machine, so it is not reliable).
+//
+// Both paths are spelled /private/var/... rather than /var/...: /var is a
+// symlink on this volume, and a lookup that does not follow it would make
+// every trace write fail silently. A missing trace must mean "the driver
+// never ran", never "the write did not resolve".
+#define RTL_NATIVE_TRACE_PATH "/private/var/tmp/rtl8192ee-native.log"
+#define RTL_NATIVE_STAGE_PATH "/private/var/tmp/rtl8192ee-stage"
 
 static int rtlNativeWriteFile(const char *path, const char *data, int len) {
     vfs_context_t ctx = vfs_context_create(NULL);
@@ -962,6 +966,15 @@ void RTL8192EENativeTraceReset() {
                        gNativeTraceLen);
 }
 
+// Called from the bundle's kmod_start (build-native.sh, kmod_info.c) before
+// any IOService instance exists. It proves the bundle linked and loaded even
+// when init() never runs: without it, a missing trace cannot distinguish "the
+// load crashed" from "the trace write never resolved".
+extern "C" void RTL8192EEAirportKextLoadMarker(void) {
+    RTL8192EENativeTraceReset();
+    RTL8192EENativeTrace("RTL8192EEAirport: kmod_start reached, bundle linked");
+}
+
 int RTL8192EE::nativeStageLimit() {
     char buf[32];
     int n = rtlNativeReadFile(RTL_NATIVE_STAGE_PATH, buf, sizeof(buf) - 1);
@@ -978,7 +991,7 @@ int RTL8192EE::nativeStageLimit() {
             return stage;
         }
     }
-    int stage = 12;
+    int stage = 0;
     if (PE_parse_boot_argn("rtlstage", &stage, sizeof(stage))) {
         if (stage < 0)
             stage = 0;
@@ -988,8 +1001,12 @@ int RTL8192EE::nativeStageLimit() {
                              stage);
         return stage;
     }
-    RTL8192EENativeTrace("RTL8192EEAirport: stage limit 12 (full)");
-    return 12;
+    // No gate anywhere means the safest gate, never the full path: a load
+    // nobody prepared (a stray kmutil load, a gate file lost with /var/tmp)
+    // must stop before the hardware, not crash the machine.
+    RTL8192EENativeTrace("RTL8192EEAirport: stage limit 0 (safe default, no %s)",
+                         RTL_NATIVE_STAGE_PATH);
+    return 0;
 }
 
 bool RTL8192EE::nativeInitLogs() {
@@ -1285,7 +1302,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:1 attached\n");
-    if (nativeStageLimit() < 8) {
+    if (nativeStageLimit() < 9) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:1\n");
         return false;
     }
@@ -1294,7 +1311,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:2 IO80211 attachInterface ok\n");
-    if (nativeStageLimit() < 9) {
+    if (nativeStageLimit() < 10) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:2\n");
         return false;
     }
@@ -1323,7 +1340,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:3 BSD interface attached\n");
-    if (nativeStageLimit() < 10) {
+    if (nativeStageLimit() < 11) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:3\n");
         return false;
     }
@@ -1363,7 +1380,7 @@ bool RTL8192EE::nativeAttachSkywalk() {
         return false;
     }
     RTL8192EENativeTrace("RTL8192EEAirport: sky:5 skywalk start ok\n");
-    if (nativeStageLimit() < 11) {
+    if (nativeStageLimit() < 12) {
         RTL8192EENativeTrace("RTL8192EEAirport: stage limit stops after sky:5\n");
         return false;
     }

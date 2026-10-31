@@ -243,37 +243,66 @@ so after a crash its last line names the phase that faulted.
 
 The same build reads its bisect gate from a file, not from the boot-arg:
 
-    /var/tmp/rtl8192ee-stage      one integer, 1..12
+    /private/var/tmp/rtl8192ee-stage      one integer, 0..12
 
 OpenCore rewrites `boot-args` from `config.plist` at every boot on this
 machine, so a runtime `nvram boot-args=... rtlstage=N` is discarded on the
 next start. The file gate needs neither a reboot nor a restaging:
 
-    sudo tools/native-stage.sh 6            # stop after the WCL gate
+    sudo tools/native-stage.sh 6            # stop after checkpoint 6
     sudo kmutil unload -b com.macslopper.RTL8192EEAirport
     sudo ./install_native.sh load
 
-    sudo tools/native-stage.sh off          # full bring-up
-    tools/native-stage.sh status            # gate + last trace lines
+    sudo tools/native-stage.sh full         # 12, full bring-up
+    sudo tools/native-stage.sh safe         # 0, load only
+    tools/native-stage.sh status            # gate, last attempt, last trace
 
-Stages, and what `start()` stops after:
+Stage N stops after checkpoint N:
 
-    1 log only          2 corecapture      3 super::start
-    4 pciInit           5 hwBringUp        6 WCL gate
-    7 sky:1 attach      8 sky:2 IO80211    9 sky:3 BSD
-   10 sky:5 start      11 watchdog/link   12 full
+     0 load/link only, init() returns false before IO80211Controller::init()
+     1 IO80211Controller::init() ok, before probe()/start()
+     2 start() entry (log only)      3 corecapture pipes/reporter
+     4 IO80211Controller::start()    5 PCI bring-up (pciInit)
+     6 radio bring-up (hwBringUp)    7 WCL command gate
+     8 sky:1 attach                  9 sky:2 IO80211 attachInterface
+    10 sky:3 BSD attach             11 sky:5 skywalk start
+    12 full bring-up
 
-`tools/native-bisect.sh` walks stages 1..12 in one run, unloading and
-reloading between them. Stage 1 is harmless (log only) and also proves the
-trace file works before any risky phase runs. If the machine reboots during
-the walk, do not rerun it: read `/var/tmp/rtl8192ee-native.log`.
+There is no "off": a missing gate file means stage 0. 0.12.4 treated a
+missing file as the full bring-up, so a load after `native-stage.sh off` went
+straight at the hardware; 0.12.5 makes the unprepared load harmless instead.
+
+`tools/native-bisect.sh` walks stages 0..12 in one run, unloading and
+reloading between them. Stage 0 is harmless and also proves the trace file
+works before any risky checkpoint runs. If the machine reboots during the
+walk, do not rerun it: read `/private/var/tmp/rtl8192ee-native.log`.
 
 The `rtlstage=N` boot-arg is still parsed as a fallback, for a machine whose
 boot loader does preserve it.
 
-Leave that running in one window, run the load in another, and the last
-breadcrumb on screen names the phase that hung. 0.12.3 contains the
-breadcrumbs; it must be staged and rebooted before it can be loaded.
+## 0.12.5: the 12:23 crash left no trace at all
+
+The 0.12.4 load in the 12:23–12:28 session ended in a reboot, and neither
+`/var/tmp/rtl8192ee-native.log`, the gate file, nor the bisect load log
+existed afterwards, although `/var/tmp` itself had older files. `init()`
+writes the trace header as its first action, so one of three things happened:
+the bundle never loaded, the crash was before `init()`, or the write never
+resolved. The unified log cannot settle it: this machine's log store is
+flooded by NVRM messages and had rotated past 12:28 within 20 minutes.
+
+0.12.5 makes that question answerable and the next attempt harmless:
+
+* the bundle's `kmod_start` writes a first line before any IOService instance
+  exists, so a trace containing only that line means "linked and loaded, but
+  `init()` never ran";
+* both paths are spelled `/private/var/tmp/...` (no `/var` symlink to follow);
+* a missing gate file is stage 0, not the full bring-up;
+* `install_native.sh load` records the attempt, the gate and the `kmutil`
+  exit code in `/private/var/tmp/rtl8192ee-attempt.txt` *before* loading, so a
+  crash cannot erase the fact that the load ran.
+
+0.12.5 must be staged and rebooted once before it can be loaded. After that
+first load, the gate changes need no reboot: unload, set the gate, load.
 
 If staging fails, `kmutil log show` is readable without root and contains the
 real reason. The first assisted attempt failed there with
