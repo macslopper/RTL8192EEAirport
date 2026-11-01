@@ -308,9 +308,12 @@ stage_and_load() {
 
     # Exit 28 means the bundle was just added and the running kernel cannot
     # start it until the next boot; trying to load it now only produces a
-    # misleading "no IO80211Controller" dump.
+    # misleading "no IO80211Controller" dump. The live UUID must match too:
+    # a load that returned 0 but started the previous AuxKC binary would
+    # otherwise be reported as the new stage.
     if [ "$rc" -ne 28 ] &&
-       load_from_auxkc && [ "$(loaded_version)" = "$VER" ]; then
+       load_from_auxkc && [ "$(loaded_version)" = "$VER" ] &&
+       [ "$(loaded_uuid)" = "$want_u" ]; then
         show_state
         exit 0
     fi
