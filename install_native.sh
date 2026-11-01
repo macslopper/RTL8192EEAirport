@@ -42,8 +42,9 @@ STAGE="$PWD/build-native/RTL8192EEAirport.kext"
 KEXT="$PWD/RTL8192EEAirport.kext"
 AUXKC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' native/Info.plist 2>/dev/null || echo "?")"
-# The driver's own evidence channel: a stage compiled into the bundle, a
-# crash-surviving trace, and the record of the last load attempt.
+# Evidence channels: the stage compiled into the bundle, and the record of the
+# last load attempt. There is no trace file since 0.12.10: writing one from the
+# load path was what reset the machine.
 TRACE_FILE="/private/var/tmp/rtl8192ee-native.log"
 ATTEMPT_FILE="/private/var/tmp/rtl8192ee-attempt.txt"
 
@@ -74,6 +75,17 @@ loaded_version() {
     kextstat 2>/dev/null | sed -n "s/.*$BUNDLE_ID (\([^)]*\)).*/\1/p" | head -1
 }
 
+# The live instance carries its executable UUID in kextstat, and that is what
+# tells two stages apart: CFBundleVersion stays constant across the bisect
+# builds. A stage that fails start() stays in kextstat, so without this the
+# next "stage" would call the new build "already loaded", exit, and leave the
+# previous stage live while the attempt file reported the new one.
+loaded_uuid() {
+    kextstat 2>/dev/null |
+        sed -n "s/.*$BUNDLE_ID ([^)]*) \([0-9A-Fa-f-][0-9A-Fa-f-]*\).*/\1/p" |
+        head -1
+}
+
 aux_version() {
     [ -r "$AUXKC" ] || return 0
     kmutil inspect -A "$AUXKC" 2>/dev/null |
@@ -81,9 +93,9 @@ aux_version() {
 }
 
 # The AuxKC keys a bundle on its executable UUID, not on CFBundleVersion. The
-# bisect keeps the version constant (0.12.9) while the compiled stage changes,
-# so a version-only "already staged" check would load the previous stage's
-# binary and label the attempt with the new stage. Compare UUIDs instead.
+# bisect keeps the version constant while the compiled stage changes, so a
+# version-only "already staged" check would load the previous stage's binary
+# and label the attempt with the new stage. Compare UUIDs instead.
 aux_uuid() {
     [ -r "$AUXKC" ] || return 0
     kmutil inspect -A "$AUXKC" --show-kext-uuids 2>/dev/null |
@@ -98,6 +110,18 @@ kext_uuid() {
         awk '{ print $2; exit }'
 }
 
+# kmutil load -b loads from the AuxKC the kernel booted with, not from the
+# file on disk. Staging rewrites the file and returns 28; until the next boot,
+# a load would run the previous stage while the attempt file reports the new
+# one. Refuse that case instead of producing a mislabelled result.
+auxkc_newer_than_boot() {
+    local boot aux
+    boot="$(sysctl -n kern.boottime 2>/dev/null |
+            sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')"
+    aux="$(stat -f %m "$AUXKC" 2>/dev/null)"
+    [ -n "$boot" ] && [ -n "$aux" ] && [ "$aux" -gt "$boot" ]
+}
+
 ethernet_loaded() {
     kextstat 2>/dev/null | grep -q "$ETHERNET_ID"
 }
@@ -106,12 +130,7 @@ show_state() {
     echo "==> kextstat:"
     kextstat 2>/dev/null | grep -E "$BUNDLE_ID|$ETHERNET_ID" || echo "    (none loaded)"
     echo "==> build stage: $(gate_value) (compile-time)"
-    echo "==> native trace (tail of $TRACE_FILE):"
-    if [ -r "$TRACE_FILE" ]; then
-        tail -8 "$TRACE_FILE" | sed 's/^/    /'
-    else
-        echo "    (none: the driver never reached init())"
-    fi
+    echo "==> native trace: disabled (0.12.10 removed the file write; IOLog only)"
     echo "==> airportd view:"
     if [ -x /usr/sbin/networksetup ]; then
         /usr/sbin/networksetup -listallhardwareports 2>/dev/null | \
@@ -168,13 +187,28 @@ load_from_auxkc() {
     local rc=$?
     printf 'kmutil load exit=%d at %s\n' "$rc" "$(date '+%F %T')" \
         >> "$ATTEMPT_FILE" 2>/dev/null || true
+    # Same reason as the pre-load sync: if the matching thread kills the
+    # machine a moment from now, this line is what says the load command
+    # itself returned and the crash came from the service start.
+    sync
     [ "$rc" -eq 0 ] || return 1
     kmutil load -z -v -P "$PERSONALITY" -b "$BUNDLE_ID" || true
-    # Gate 0 stops in init() before super::init(); gate 1 stops at the entry
-    # of start(). Either way the bundle is loaded and no controller exists.
-    # Do not call that a failure.
-    if [ "$gate" -lt 2 ] 2>/dev/null; then
-        echo "==> gate $gate: load-only, the driver stops before touching the controller"
+    # Any stage below 13 stops on purpose: 0 in init() before super::init(),
+    # 1 at the entry of start(), 2..12 after a checkpoint. The bundle stays in
+    # kextstat and no controller exists, and that is the expected result of the
+    # bisect, not a failure. Only the full bring-up is expected to register an
+    # IO80211Controller.
+    if [ "$gate" -lt 13 ] 2>/dev/null; then
+        echo "==> gate $gate: expected partial start, the driver stopped at its checkpoint"
+        # The load survived, so the unified log has the breadcrumbs: show them.
+        # They are not crash evidence (the kernel mirror loses the last second
+        # before a reset), but on a surviving boot they say exactly how far
+        # start() got.
+        sleep 3
+        echo "==> IOLog breadcrumbs (last 2 minutes):"
+        /usr/bin/log show --last 2m --style compact \
+            --predicate 'process == "kernel" AND eventMessage CONTAINS "RTL8192EEAirport"' \
+            2>/dev/null | tail -25 | sed 's/^/    /' || true
         return 0
     fi
     # kextstat lists the bundle even when start() failed, so the useful
@@ -204,8 +238,10 @@ stage_and_load() {
         die "build-native is version $stage_ver, project is $VER; run ./build-native.sh"
 
     current="$(loaded_version)"
-    if [ -n "$current" ] && [ "$current" = "$VER" ]; then
-        echo "==> $BUNDLE_ID $VER is already loaded"
+    want_u="$(kext_uuid "$STAGE")"
+    if [ -n "$current" ] && [ "$current" = "$VER" ] &&
+       [ -n "$want_u" ] && [ "$(loaded_uuid)" = "$want_u" ]; then
+        echo "==> $BUNDLE_ID $VER UUID $want_u is already loaded"
         show_state
         exit 0
     fi
@@ -303,18 +339,16 @@ case "${1:-stage}" in
         ;;
     load)
         require_root load
+        if auxkc_newer_than_boot; then
+            die "the AuxKC was staged after this boot; reboot first, or the previous stage will run"
+        fi
         gate="$(gate_value)"
         echo "==> build stage: $gate (compile-time)"
         if [ -r "$ATTEMPT_FILE" ]; then
             echo "==> last load attempt:"
             sed 's/^/    /' "$ATTEMPT_FILE"
         fi
-        echo "==> previous trace (tail of $TRACE_FILE):"
-        if [ -r "$TRACE_FILE" ]; then
-            tail -12 "$TRACE_FILE" | sed 's/^/    /'
-        else
-            echo "    (none)"
-        fi
+        echo "==> native trace: disabled since 0.12.10 (the file write was the crash)"
         current="$(loaded_version)"
         if [ -n "$current" ]; then
             # A start() that returned false still leaves the bundle in
@@ -347,6 +381,12 @@ case "${1:-stage}" in
         fi
         [ "$aux" = "$VER" ] || \
             die "the AuxKC has $aux, expected $VER; stage the new build and reboot first"
+        # Same version, different stage: the AuxKC and the staged bundle must
+        # be the same binary, or the attempt file would label the wrong stage.
+        aux_u="$(aux_uuid)"
+        want_u="$(kext_uuid "$KEXT")"
+        [ -n "$aux_u" ] && [ "$aux_u" = "$want_u" ] || \
+            die "the AuxKC holds UUID ${aux_u:-none}, the staged bundle is ${want_u:-none}; run stage again and reboot"
         if ! load_from_auxkc; then
             die "load from the AuxKC failed (see the kernel messages above); if $VER is new, stage it and reboot first"
         fi
@@ -370,12 +410,7 @@ case "${1:-stage}" in
         else
             echo "==> last load attempt: (none at $ATTEMPT_FILE)"
         fi
-        echo "==> native trace ($TRACE_FILE):"
-        if [ -r "$TRACE_FILE" ]; then
-            tail -40 "$TRACE_FILE" | sed 's/^/    /'
-        else
-            echo "    (none: the driver never reached init())"
-        fi
+        echo "==> native trace: disabled since 0.12.10 (the file write was the crash)"
         show_state
         dump_start_diagnostics
         ;;

@@ -10,7 +10,7 @@
 #
 #   0   load/link only: init() returns false before IO80211Controller::init()
 #   1   IO80211Controller::init() ok, then start() refuses at its entry
-#   2   start:1 entry; opens the trace file (first VFS call), then stop
+#   2   start:1 entry (stage gate + IOLog breadcrumbs only), then stop
 #   3   + corecapture pipes and fault reporter
 #   4   + IO80211Controller::start()
 #   5   + start:4 checkpoint, then stop
@@ -23,15 +23,17 @@
 #  12   + skywalk start (sky:5)
 #  13   full bring-up
 #
-# From stage 2 on the driver rewrites its breadcrumbs to
+# There is no trace file any more. 0.12.6-0.12.9 wrote breadcrumbs to
 #   /private/var/tmp/rtl8192ee-native.log
-# at every checkpoint, so after a crash the last line names the checkpoint
-# that faulted. Stages 0 and 1 write no trace: nothing before start() touches
-# the VFS.
+# from start(); every build that reached that write reset the machine with no
+# file and no log line, while stage 1 (which differs only by not calling it)
+# survived. The write was the crash, so breadcrumbs are IOLog only now. A
+# crash is bisected by the binary surviving a load plus the synced attempt
+# file, whose gate=N line names the stage that ran.
 #
 # Usage: tools/native-stage.sh N       # build stage N (0..13)
 #        tools/native-stage.sh full    # same as 13
-#        tools/native-stage.sh status  # built stage, last attempt, last trace
+#        tools/native-stage.sh status  # built stage and last attempt
 #
 # Then, as root:
 #   sudo ./install_native.sh stage    # stages into the AuxKC (exit 28 = reboot)
@@ -58,10 +60,10 @@ show_status() {
         echo "last load attempt: (none at $ATTEMPT_FILE)"
     fi
     if [ -r "$TRACE_FILE" ]; then
-        echo "last trace:"
+        echo "last trace: (stale file from a pre-0.12.10 build)"
         tail -15 "$TRACE_FILE" | sed 's/^/    /'
     else
-        echo "last trace: (none at $TRACE_FILE)"
+        echo "last trace: none (the driver writes no trace file since 0.12.10)"
     fi
 }
 

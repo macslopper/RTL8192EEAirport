@@ -232,21 +232,22 @@ corecapture/Skywalk setup:
     start:9/10 attach skywalk   (sky:1..5 inside)
     start:11 registered
 
-On this machine the breadcrumbs are not enough on their own: the kernel
-reboots with no panic report, and `IOLog` does not reach the unified log, so
-`dmesg` from the next boot has nothing. The native build therefore writes
-every breadcrumb to a file that survives the crash:
+On this machine the breadcrumbs are not enough on their own: a native load
+that faults reboots the box with no panic report. `IOLog` does reach the
+unified log — the Ethernet personality's lines are there — but the kernel
+mirror lags and the last second before a hard reset is lost, so `IOLog` is
+evidence for a boot that survives, not for a crash.
+
+Versions 0.12.6 through 0.12.9 tried to fix that by writing every breadcrumb
+to a file that survives the crash:
 
     /private/var/tmp/rtl8192ee-native.log
 
-The file is rewritten from an in-memory copy on every line (a complete
-prefix survives a mid-write fault) and every write is fsynced. It is opened by
-the first statement of `start()`: `init()` and the matching path stay
-VFS-free, the buffer collects the `init()`/probe lines first, and the first
-write is its own checkpoint. A trace therefore always starts at
-`=== RTL8192EEAirport native load ===` and its last line names the phase that
-faulted; a *missing* trace means the write itself, or something before
-`start()`, faulted.
+That design was wrong, and the file is gone since 0.12.10 (see below). A
+native load is now bisected with two things that cannot be lost: whether the
+machine survived the load, and the attempt file `install_native.sh` writes
+and fsyncs, whose `gate=N` line names the stage that ran. Nothing on the load
+path touches the VFS.
 
 The bisect stage is fixed at build time, `-DRTL_NATIVE_STAGE=N`:
 
@@ -257,7 +258,7 @@ The bisect stage is fixed at build time, `-DRTL_NATIVE_STAGE=N`:
 
     ./build-native.sh --stage 13         # full bring-up
     ./build-native.sh --stage 0          # load only (the default)
-    tools/native-stage.sh status         # built stage, last attempt, last trace
+    tools/native-stage.sh status         # built stage and last attempt
 
 The stage is stamped into the built bundle's `Info.plist` as `RTLNativeStage`, so `install_native.sh` reports the build it is about to load instead of guessing. It is deliberately not a runtime knob: NVRAM and `boot-args` on this machine belong to OpenCore, and 0.12.6 lost `rtlstage` from NVRAM across a crash reboot, which is exactly the kind of silent change that makes a crash hard to read. A build nobody prepared defaults to stage 0 and stops before the hardware, and an out-of-range value is treated the same way rather than clamped up to the full bring-up.
 
@@ -265,16 +266,44 @@ Stage N stops after checkpoint N:
 
      0 load/link only, init() returns false before IO80211Controller::init()
      1 IO80211Controller::init() ok, then start() refuses at its entry
-     2 start:1 (trace opened)        3 corecapture pipes/reporter
+     2 start:1 (stage gate + IOLog only)  3 corecapture pipes/reporter
      4 IO80211Controller::start()    5 start:4 checkpoint
      6 PCI bring-up (pciInit)        7 radio bring-up (hwBringUp)
      8 WCL command gate              9 sky:1 attach
     10 sky:2 IO80211 attachInterface 11 sky:3 BSD attach
     12 sky:5 skywalk start           13 full bring-up
 
-Because the stage is compiled in, a stage change costs one rebuild, one restage and one reboot. Stages 0 and 1 write no trace by design (no VFS before `start()`); from stage 2 the trace names the faulting checkpoint.
+Because the stage is compiled in, a stage change costs one rebuild, one restage and one reboot. No stage writes a trace file; the load path has no VFS call at all since 0.12.10.
+
+## 0.12.10: the trace write was the crash
+
+Stage 1 (0.12.9, UUID `E6E33648`) loaded at 15:38:47 and the machine survived:
+`init()`, `probe()`, `attach()`, the entry of `start()`, the failed-start
+detach/free and the later `kmutil unload` are all safe. Stage 2 differed from
+it by exactly one call, `RTL8192EENativeTraceEnable()` at the top of `start()`,
+and every stage-2 load reset the machine — 0.12.9 at 15:44, then 0.12.8 and
+0.12.9 at stage 13.
+
+The last attempt (16:12:27, UUID `B5EADD1C`) also ran the identical
+open/write/fsync/close from `kmod_start`, before any `IOService` existed, and
+added `os_log` markers plus a 15 s `IOSleep` before the write in `start()`. It
+left no trace file, no `os_log` entry and no panic report, and the machine
+reset again.
+
+So the write itself is the fault, not the checkpoint it was meant to record:
+a blocking VFS write from the IOKit matching thread during service start, on a
+load path that is otherwise proven safe. 0.12.10 removes it. `NTRACE` is
+`IOLog` only, `kmod_start` emits one `IOLog` line with no allocation, and the
+`sys/vnode.h`/`sys/vnode_if.h`/`sys/uio.h`/`sys/fcntl.h`/`sys/mount.h`/
+`sys/proc.h`/`os/log.h` includes are gone with it. The built binary imports no
+`vnode_open`, `vn_rdwr`, `vfs_context_*`, `VNOP_FSYNC` or `os_log` symbol.
+
+A crash is bisected from here with binary survival plus the synced attempt
+file, whose `gate=N` line names the stage that ran.
 
 ## 0.12.9: the 12:35 full load died before start:4
+
+*Superseded by 0.12.10: the trace write this section moved to the top of `start()` turned out to be the crash. Kept as the record of how the bisect narrowed.*
 
 The first 0.12.8 load was built at stage 13 and ran `sudo ./install_native.sh load` at 12:34:56. The machine rebooted immediately, and afterwards there was no trace file, no attempt file and no panic report. The staged kext and the AuxKC both reported 0.12.8 / stage 13, so the load was the one we meant to run.
 
@@ -286,7 +315,7 @@ Stages 0 and 1 were already cleared (0.12.6 loaded both), but everything between
 
 OpenCore owns `boot-args` and NVRAM on this machine, and 0.12.6 lost `rtlstage` from NVRAM across the 01:10 crash reboot while every other variable survived. A gate that can disappear between two loads is worse than no gate: it makes a crash ambiguous, and it was the reason the gate-1 result had to be reconstructed from the attempt file at all.
 
-0.12.8 removes the runtime gate. `nativeStageLimit()` returns `RTL_NATIVE_STAGE`, a build-time constant (default 0, 13 = full); the `/options` reader and its ASCII/big-endian parser are gone, and so is `tools/native-bisect.sh`, whose premise was unload-and-reload in one boot. `build-native.sh --stage N` compiles the stage and stamps `RTLNativeStage` into the bundle's `Info.plist`; `tools/native-stage.sh N` wraps it and `tools/native-stage.sh status` shows the built stage, the last attempt and the last trace.
+0.12.8 removes the runtime gate. `nativeStageLimit()` returns `RTL_NATIVE_STAGE`, a build-time constant (default 0, 13 = full); the `/options` reader and its ASCII/big-endian parser are gone, and so is `tools/native-bisect.sh`, whose premise was unload-and-reload in one boot. `build-native.sh --stage N` compiles the stage and stamps `RTLNativeStage` into the bundle's `Info.plist`; `tools/native-stage.sh N` wraps it and `tools/native-stage.sh status` shows the built stage and the last attempt.
 
 The unload fault described below is unaffected by this: stage 1 still refuses in `start()`, not in `init()`.
 
@@ -345,12 +374,12 @@ them, and 0.12.5 would have made it worse by reading the gate file inside
   from "crashed before start:4". The attempt file that
   `install_native.sh load` writes *before* loading covers that gap.
 
-What the next loads now prove, one gate at a time: stage 0 that the gate
-lookup and the bundle load are harmless; stage 1 that `IO80211Controller::init()`
-survives; stage 5 that the first VFS write survives. A crash at stage 1 is
-therefore the superclass init, not the trace or the gate. Stages 0 and 1
-write no trace by design (no VFS yet), so the evidence there is
-`/private/var/tmp/rtl8192ee-attempt.txt` plus the machine surviving.
+What the stage loads prove, one stage at a time: stage 0 that the bundle load is
+harmless; stage 1 that `IO80211Controller::init()` survives; stage 2 that the
+entry of `start()` and its `IOLog` breadcrumbs are harmless. Since 0.12.10 the
+evidence is `/private/var/tmp/rtl8192ee-attempt.txt` (its `gate=N` line names
+the stage that ran) plus the machine surviving; nothing on the load path writes
+a file.
 
 ## 0.12.5: the 12:23 crash left no trace at all
 

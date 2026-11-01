@@ -25,8 +25,10 @@ extern const UInt32 gRTL8192EEFwLen;
 
 #ifdef RTL8192EE_NATIVE
 #define super IO80211Controller
-// NTRACE logs to IOLog and to /var/tmp/rtl8192ee-native.log, because IOLog
-// does not survive the reboot this machine does after a native load fault.
+// NTRACE is IOLog on both personalities. On this machine IOLog does reach the
+// unified log, but the kernel mirror loses the last second before a hard reset,
+// so a crash is bisected by the binary surviving a load plus the attempt file
+// install_native.sh writes, not by these lines.
 #define NTRACE(...) RTL8192EENativeTrace(__VA_ARGS__)
 #else
 #define super IOEthernetController
@@ -48,10 +50,6 @@ static UInt32 gWpaRxTrace = 0;
 
 bool RTL8192EE::init(OSDictionary *properties) {
 #ifdef RTL8192EE_NATIVE
-    // Start a fresh trace for this load. If the file contains only this
-    // header after a crash, the fault is at bundle load or in
-    // IO80211Controller::init().
-    RTL8192EENativeTraceReset();
     int stageLimit = nativeStageLimit();
     NTRACE("RTL8192EEAirport: init:0 stage %d", stageLimit);
     // Stage 0 proves the bundle links and loads and nothing else: no
@@ -238,18 +236,10 @@ bool RTL8192EE::start(IOService *provider) {
         NTRACE("RTL8192EEAirport: stage 1 stops at start entry, init ok\n");
         return false;
     }
-    // First VFS call of the load. 0.12.6 kept it at start:4 to isolate it;
-    // the 12:35 full load then died before start:4 and left no file at all,
-    // so init(), probe() and start:1..3 had no evidence. Opening the file
-    // here keeps init() and the matching path VFS-free (stage 1 still stops
-    // above, before this line) and makes the first write its own checkpoint:
-    // no file after a crash means the write, or something before start(),
-    // faulted.
-    RTL8192EENativeTraceEnable();
-    // Numbered breadcrumbs. Each one rewrites
-    // /private/var/tmp/rtl8192ee-native.log: a fault here reboots this
-    // machine with no panic report and IOLog does not survive it. Keep these
-    // cheap and unconditional.
+    // Breadcrumb checkpoints, IOLog only. Each stage stops after checkpoint N;
+    // stage 13 is the full bring-up. There is no file write on this path: the
+    // trace file that 0.12.6-0.12.9 opened here was itself what reset the
+    // machine (stage 1, which differed only by not calling it, survived).
     NTRACE("RTL8192EEAirport: start:1 begin\n");
     int stageLimit = nativeStageLimit();
     NTRACE("RTL8192EEAirport: stage limit %d\n", stageLimit);
@@ -287,8 +277,8 @@ bool RTL8192EE::start(IOService *provider) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:3\n");
         goto fail;
     }
-    // The trace file was opened at the top of start(); this checkpoint stays
-    // so the stage numbers and the trace vocabulary do not shift.
+    // start:4 has no call of its own; it stays so the stage numbers match the
+    // table in native/README.md and tools/native-stage.sh.
     NTRACE("RTL8192EEAirport: start:4 checkpoint\n");
     if (stageLimit < 6) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:4\n");

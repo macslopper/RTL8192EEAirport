@@ -30,12 +30,6 @@
 #include <net/if.h>
 #include <string.h>
 #include <stdarg.h>
-#include <sys/vnode.h>
-#include <sys/vnode_if.h>
-#include <sys/uio.h>
-#include <sys/fcntl.h>
-#include <sys/mount.h>
-#include <sys/proc.h>
 
 // ---------------------------------------------------------------------------
 // Ethernet wrapper handed to the BSD stack.
@@ -846,51 +840,21 @@ bool RTL8192EE::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
     return ret && fNativeLogPipe && fNativeDataPathPipe && fNativeSnapshotsPipe;
 }
 
-// --- crash-surviving trace and stage gate --------------------------------
-// This machine does not keep a panic log: a native load reboots with no
-// panic-full report, no aapl,panic-info, and IOLog never reaches the unified
-// log, so a crash leaves no evidence at all. The breadcrumbs therefore go to
-// a file on the data volume, which survives the crash.
+// --- breadcrumbs and stage gate -----------------------------------------
+// This machine keeps no panic log for a native load: the reset leaves no
+// panic-full report and no aapl,panic-info. IOLog does reach the unified log
+// (the Ethernet personality proves it on this same machine), but the kernel
+// mirror lags, so the last second before a hard reset is lost. Breadcrumbs
+// here are therefore for a boot that survives; a crash is bisected by the
+// binary surviving a load plus the synced attempt file that
+// install_native.sh writes (gate=N, then the kmutil exit line).
 //
-// Two rules learned from the loads that left no trace at all:
-//   * no VFS call from init(). init() runs inside service matching, and a
-//     gate of 1 (log only) still crashed with no file. The trace file is
-//     opened from the top of start() and never from init() or probe().
-//   * the write itself is fsynced, so a missing file means the write never
-//     ran; a file whose last line is "start:N" means the crash is after N.
-#define RTL_NATIVE_TRACE_PATH "/private/var/tmp/rtl8192ee-native.log"
-
-static int rtlNativeWriteFile(const char *path, const char *data, int len) {
-    vfs_context_t ctx = vfs_context_create(NULL);
-    vnode_t vp = NULL;
-    // Rewrite the whole file rather than append: O_APPEND is applied by the
-    // write(2) syscall, not by vn_rdwr(), which writes at the offset it is
-    // given. Rewriting from an in-memory copy keeps the file consistent and
-    // leaves a complete prefix if the machine dies mid-write.
-    errno_t err = vnode_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644, 0,
-                             &vp, ctx);
-    if (err != 0 || vp == NULL) {
-        vfs_context_rele(ctx);
-        return -1;
-    }
-    int resid = 0;
-    err = vn_rdwr(UIO_WRITE, vp, (caddr_t)data, len, 0, UIO_SYSSPACE,
-                  IO_NOCACHE, vfs_context_ucred(ctx), &resid, NULL);
-    (void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
-    vnode_close(vp, FWRITE, ctx);
-    vfs_context_rele(ctx);
-    return err;
-}
-
-// The trace is small and written whole; 8 KB holds a full start() plus the
-// stop path. If it ever overflows, the oldest half is dropped.
-#define RTL_NATIVE_TRACE_MAX 8192
-static char gNativeTraceBuf[RTL_NATIVE_TRACE_MAX];
-static int  gNativeTraceLen = 0;
-// Off until RTL8192EENativeTraceEnable() runs in start(): init() and the
-// matching path must not touch the VFS.
-static bool gNativeTraceFile = false;
-
+// There is deliberately no file, no VFS and no os_log on this path. Versions
+// 0.12.6 through 0.12.9 tried to write /private/var/tmp/rtl8192ee-native.log
+// from start(), and the last build also from kmod_start. Every build that
+// reached the write reset the machine with no file and no log line, while the
+// stage that differed only by not making the call survived. The trace design
+// was the crash; it is removed, not worked around.
 void RTL8192EENativeTrace(const char *fmt, ...) {
     char line[320];
     va_list ap;
@@ -906,48 +870,12 @@ void RTL8192EENativeTrace(const char *fmt, ...) {
         line[n++] = '\n';
     line[n] = '\0';
     IOLog("%s", line);
-    if (gNativeTraceLen + n > RTL_NATIVE_TRACE_MAX) {
-        int drop = RTL_NATIVE_TRACE_MAX / 2;
-        if (drop > gNativeTraceLen)
-            drop = gNativeTraceLen;
-        memmove(gNativeTraceBuf, gNativeTraceBuf + drop,
-                (size_t)(gNativeTraceLen - drop));
-        gNativeTraceLen -= drop;
-    }
-    memcpy(gNativeTraceBuf + gNativeTraceLen, line, (size_t)n);
-    gNativeTraceLen += n;
-    if (gNativeTraceFile)
-        rtlNativeWriteFile(RTL_NATIVE_TRACE_PATH, gNativeTraceBuf,
-                           gNativeTraceLen);
-}
-
-void RTL8192EENativeTraceReset() {
-    // Buffer only: init() runs in the matching path and must not touch the
-    // VFS. The file is created by RTL8192EENativeTraceEnable() in start().
-    const char *header = "=== RTL8192EEAirport native load ===\n";
-    int n = (int)strlen(header);
-    if (n > RTL_NATIVE_TRACE_MAX)
-        n = RTL_NATIVE_TRACE_MAX;
-    memcpy(gNativeTraceBuf, header, (size_t)n);
-    gNativeTraceLen = n;
-    IOLog("%s", header);
-}
-
-// First VFS call of a load, made from start() after super::start() returned.
-// Until this runs, NTRACE only reaches IOLog.
-void RTL8192EENativeTraceEnable() {
-    gNativeTraceFile = true;
-    rtlNativeWriteFile(RTL_NATIVE_TRACE_PATH, gNativeTraceBuf,
-                       gNativeTraceLen);
 }
 
 // Called from the bundle's kmod_start (build-native.sh, kmod_info.c) before
-// any IOService instance exists. Since 0.12.6 it only resets the in-memory
-// trace and emits one IOLog line: the trace file is not opened before
-// start:4, so that the first VFS call of a load has its own checkpoint and
-// the evidence file is never the thing that decides whether a load crashed.
+// any IOService instance exists. One line, no allocation and no VFS: it only
+// proves the bundle linked and the kext-loading path ran.
 extern "C" void RTL8192EEAirportKextLoadMarker(void) {
-    RTL8192EENativeTraceReset();
     IOLog("RTL8192EEAirport: kmod_start reached, bundle linked\n");
 }
 

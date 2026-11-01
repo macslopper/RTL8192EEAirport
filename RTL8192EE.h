@@ -128,12 +128,12 @@ struct RTL8192EEDebug {
 };
 
 #ifdef RTL8192EE_NATIVE
-// Crash-proof breadcrumbs: IOLog dies with the reboot on this machine, so the
-// native build also appends each line to /private/var/tmp/rtl8192ee-native.log
-// once start() has enabled the file.
+// Breadcrumbs for a boot that survives. IOLog reaches the unified log, but the
+// kernel mirror lags and loses the last second before a hard reset, so these
+// lines are not crash evidence; the stage bisect uses binary survival plus the
+// synced attempt file from install_native.sh. No VFS and no os_log here: the
+// trace file that earlier versions wrote from start() was itself the crash.
 void RTL8192EENativeTrace(const char *fmt, ...);
-void RTL8192EENativeTraceReset();
-void RTL8192EENativeTraceEnable();
 
 // Bisect stage, fixed at build time: -DRTL_NATIVE_STAGE=N stops the driver
 // after checkpoint N (13 is the full bring-up). It is deliberately not a
