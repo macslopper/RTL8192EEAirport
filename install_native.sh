@@ -80,6 +80,24 @@ aux_version() {
         awk -v id="$BUNDLE_ID" '$1 == id { print $2; exit }'
 }
 
+# The AuxKC keys a bundle on its executable UUID, not on CFBundleVersion. The
+# bisect keeps the version constant (0.12.9) while the compiled stage changes,
+# so a version-only "already staged" check would load the previous stage's
+# binary and label the attempt with the new stage. Compare UUIDs instead.
+aux_uuid() {
+    [ -r "$AUXKC" ] || return 0
+    kmutil inspect -A "$AUXKC" --show-kext-uuids 2>/dev/null |
+        awk -v id="$BUNDLE_ID" '$1 == id { u = $4; gsub(/[()]/, "", u); print u; exit }'
+}
+
+kext_uuid() {
+    local exe
+    exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \
+           "$1/Contents/Info.plist" 2>/dev/null)"
+    dwarfdump --uuid "$1/Contents/MacOS/${exe:-RTL8192EEAirport}" 2>/dev/null |
+        awk '{ print $2; exit }'
+}
+
 ethernet_loaded() {
     kextstat 2>/dev/null | grep -q "$ETHERNET_ID"
 }
@@ -208,9 +226,20 @@ stage_and_load() {
     codesign --force --deep --sign - "$KEXT" || die "codesign failed"
 
     if [ "$(aux_version)" = "$VER" ]; then
-        if load_from_auxkc && [ "$(loaded_version)" = "$VER" ]; then
-            show_state
-            exit 0
+        local aux_u built_u
+        aux_u="$(aux_uuid)"
+        built_u="$(kext_uuid "$KEXT")"
+        if [ -n "$aux_u" ] && [ "$aux_u" = "$built_u" ]; then
+            if load_from_auxkc && [ "$(loaded_version)" = "$VER" ]; then
+                show_state
+                exit 0
+            fi
+        else
+            # Same CFBundleVersion, different binary: a different compile-time
+            # stage. Loading the AuxKC now would silently run the old stage and
+            # write the new stage number into the attempt file.
+            echo "==> the AuxKC holds $BUNDLE_ID $VER UUID ${aux_u:-none},"
+            echo "    this build is stage $(gate_value) UUID ${built_u:-none}: restaging"
         fi
     fi
 
@@ -220,8 +249,12 @@ stage_and_load() {
     rc=$?
     echo "    kmutil load -p exit=$rc"
 
-    if [ "$(aux_version)" != "$VER" ]; then
-        echo "error: $BUNDLE_ID $VER was not added to $AUXKC" >&2
+    local aux_now want_u
+    aux_now="$(aux_uuid)"
+    want_u="$(kext_uuid "$KEXT")"
+    if [ -z "$aux_now" ] || [ "$aux_now" != "$want_u" ]; then
+        echo "error: $BUNDLE_ID $VER stage $(gate_value) (UUID ${want_u:-none}) is not in $AUXKC" >&2
+        echo "       the AuxKC holds UUID ${aux_now:-none}" >&2
         echo "==> signature check" >&2
         codesign --verify --deep --strict --verbose=2 "$KEXT" 2>&1 | sed 's/^/    /' >&2
         echo "==> kmutil diagnostics" >&2
@@ -235,7 +268,7 @@ stage_and_load() {
             "$KEXT/Contents/Info.plist" 2>&1 | sed 's/^/    OSBundleRequired: /' >&2
         die "AuxKC staging failed (kmutil exit $rc); full log: $LOG"
     fi
-    echo "==> $BUNDLE_ID $VER is present in $AUXKC"
+    echo "==> $BUNDLE_ID $VER stage $(gate_value) UUID $want_u is present in $AUXKC"
 
     # Exit 28 means the bundle was just added and the running kernel cannot
     # start it until the next boot; trying to load it now only produces a
