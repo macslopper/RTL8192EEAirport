@@ -855,10 +855,9 @@ bool RTL8192EE::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
 // Two rules learned from the loads that left no trace at all:
 //   * no VFS call from init(). init() runs inside service matching, and a
 //     gate of 1 (log only) still crashed with no file. The trace file is
-//     opened only from start(), after super::start() has returned.
-//   * the gate is not a file either. It is read from the device tree
-//     /options node, which is exactly what "sudo nvram rtlstage=N" updates;
-//     that read is a memory lookup, not a vnode lookup.
+//     opened from the top of start() and never from init() or probe().
+//   * the write itself is fsynced, so a missing file means the write never
+//     ran; a file whose last line is "start:N" means the crash is after N.
 #define RTL_NATIVE_TRACE_PATH "/private/var/tmp/rtl8192ee-native.log"
 
 static int rtlNativeWriteFile(const char *path, const char *data, int len) {

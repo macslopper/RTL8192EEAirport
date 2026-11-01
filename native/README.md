@@ -225,7 +225,7 @@ corecapture/Skywalk setup:
     logs:a work queue ... logs:h snapshot reporter ok
     start:2 logs ready
     start:3 super::start ok
-    start:4 trace file enabled
+    start:4 checkpoint (trace already open)
     start:5 pciInit ok
     start:6/7 hwBringUp
     start:8 gate ready
@@ -240,12 +240,13 @@ every breadcrumb to a file that survives the crash:
     /private/var/tmp/rtl8192ee-native.log
 
 The file is rewritten from an in-memory copy on every line (a complete
-prefix survives a mid-write fault). It is not opened before start:4: the
-buffer collects the `init()`, probe and early `start()` lines first, and the
-first VFS call of the load writes all of them at once. A trace therefore
-always starts at `=== RTL8192EEAirport native load ===` and its last line
-names the phase that faulted; a *missing* trace means the load died before
-start:4.
+prefix survives a mid-write fault) and every write is fsynced. It is opened by
+the first statement of `start()`: `init()` and the matching path stay
+VFS-free, the buffer collects the `init()`/probe lines first, and the first
+write is its own checkpoint. A trace therefore always starts at
+`=== RTL8192EEAirport native load ===` and its last line names the phase that
+faulted; a *missing* trace means the write itself, or something before
+`start()`, faulted.
 
 The bisect stage is fixed at build time, `-DRTL_NATIVE_STAGE=N`:
 
@@ -264,14 +265,22 @@ Stage N stops after checkpoint N:
 
      0 load/link only, init() returns false before IO80211Controller::init()
      1 IO80211Controller::init() ok, then start() refuses at its entry
-     2 start() entry (log only)      3 corecapture pipes/reporter
-     4 IO80211Controller::start()    5 trace file opened (first VFS call)
+     2 start:1 (trace opened)        3 corecapture pipes/reporter
+     4 IO80211Controller::start()    5 start:4 checkpoint
      6 PCI bring-up (pciInit)        7 radio bring-up (hwBringUp)
      8 WCL command gate              9 sky:1 attach
     10 sky:2 IO80211 attachInterface 11 sky:3 BSD attach
     12 sky:5 skywalk start           13 full bring-up
 
-Because the stage is compiled in, a stage change costs one rebuild, one restage and one reboot. Stages below 5 write no trace by design, so their only evidence is the attempt file plus the machine surviving; from stage 5 the trace names the faulting checkpoint.
+Because the stage is compiled in, a stage change costs one rebuild, one restage and one reboot. Stages 0 and 1 write no trace by design (no VFS before `start()`); from stage 2 the trace names the faulting checkpoint.
+
+## 0.12.9: the 12:35 full load died before start:4
+
+The first 0.12.8 load was built at stage 13 and ran `sudo ./install_native.sh load` at 12:34:56. The machine rebooted immediately, and afterwards there was no trace file, no attempt file and no panic report. The staged kext and the AuxKC both reported 0.12.8 / stage 13, so the load was the one we meant to run.
+
+Two things follow from that. The trace write is fsynced, so a missing trace is not a lost write: the crash happened at or before `start:4`, i.e. in `init()`, `probe()`, `attach()`, `start:1`, `nativeInitLogs()` or `super::start()`. And the attempt file did not survive because it is a plain shell redirect without fsync — `install_native.sh` now calls `sync` after writing it, so the next crash cannot erase the fact that the load started.
+
+Stages 0 and 1 were already cleared (0.12.6 loaded both), but everything between the start of `start()` and `start:4` had no evidence at all. 0.12.9 moves `RTL8192EENativeTraceEnable()` to the first statement of `start()`: `init()` and the matching path stay VFS-free, stage 1 still returns before the write, and a crash from `start:1` on now leaves a file whose last line names the checkpoint. If the next full load leaves no file again, the fault is the write itself or in `probe()`/`attach()`.
 
 ## 0.12.8: the stage is compiled in, no runtime gate
 

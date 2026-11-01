@@ -142,6 +142,10 @@ load_from_auxkc() {
     printf 'attempt %s uid=%s gate=%s bundle=%s\n' \
         "$(date '+%F %T')" "$(id -u)" "$gate" "$VER" \
         > "$ATTEMPT_FILE" 2>/dev/null || true
+    # The 12:35 crash lost this file even though the load had started: a hard
+    # reset drops the last seconds of unflushed writes. Push it out first so
+    # the record survives the crash it is meant to describe.
+    sync
     kmutil load -z -v -b "$BUNDLE_ID"
     local rc=$?
     printf 'kmutil load exit=%d at %s\n' "$rc" "$(date '+%F %T')" \
@@ -292,6 +296,7 @@ case "${1:-stage}" in
             printf 'unload %s uid=%s bundle=%s (start)\n' \
                 "$(date '+%F %T')" "$(id -u)" "$current" \
                 >> "$ATTEMPT_FILE" 2>/dev/null || true
+            sync
             echo "==> unloading $BUNDLE_ID $current before loading"
             kmutil unload -b "$BUNDLE_ID" 2>&1 || true
         fi
@@ -299,6 +304,7 @@ case "${1:-stage}" in
             printf 'unload %s uid=%s bundle=%s ethernet (start)\n' \
                 "$(date '+%F %T')" "$(id -u)" "$ETHERNET_ID" \
                 >> "$ATTEMPT_FILE" 2>/dev/null || true
+            sync
             echo "==> unloading Ethernet-mode $ETHERNET_ID first"
             kmutil unload -b "$ETHERNET_ID" 2>&1 || true
         fi

@@ -238,10 +238,18 @@ bool RTL8192EE::start(IOService *provider) {
         NTRACE("RTL8192EEAirport: stage 1 stops at start entry, init ok\n");
         return false;
     }
-    // Numbered breadcrumbs. Each one also goes to
-    // /private/var/tmp/rtl8192ee-native.log (NTRACE) once start:4 has enabled
-    // the file: a fault here reboots this machine with no panic report and
-    // IOLog does not survive it. Keep these cheap and unconditional.
+    // First VFS call of the load. 0.12.6 kept it at start:4 to isolate it;
+    // the 12:35 full load then died before start:4 and left no file at all,
+    // so init(), probe() and start:1..3 had no evidence. Opening the file
+    // here keeps init() and the matching path VFS-free (stage 1 still stops
+    // above, before this line) and makes the first write its own checkpoint:
+    // no file after a crash means the write, or something before start(),
+    // faulted.
+    RTL8192EENativeTraceEnable();
+    // Numbered breadcrumbs. Each one rewrites
+    // /private/var/tmp/rtl8192ee-native.log: a fault here reboots this
+    // machine with no panic report and IOLog does not survive it. Keep these
+    // cheap and unconditional.
     NTRACE("RTL8192EEAirport: start:1 begin\n");
     int stageLimit = nativeStageLimit();
     NTRACE("RTL8192EEAirport: stage limit %d\n", stageLimit);
@@ -279,10 +287,9 @@ bool RTL8192EE::start(IOService *provider) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:3\n");
         goto fail;
     }
-    // First VFS call of the load. Kept at its own checkpoint: if the machine
-    // dies here, the file write is the fault, not the hardware.
-    RTL8192EENativeTraceEnable();
-    NTRACE("RTL8192EEAirport: start:4 trace to file enabled\n");
+    // The trace file was opened at the top of start(); this checkpoint stays
+    // so the stage numbers and the trace vocabulary do not shift.
+    NTRACE("RTL8192EEAirport: start:4 checkpoint\n");
     if (stageLimit < 6) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:4\n");
         goto fail;

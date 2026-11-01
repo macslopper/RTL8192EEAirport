@@ -10,10 +10,10 @@
 #
 #   0   load/link only: init() returns false before IO80211Controller::init()
 #   1   IO80211Controller::init() ok, then start() refuses at its entry
-#   2   start() entry, log only
+#   2   start:1 entry; opens the trace file (first VFS call), then stop
 #   3   + corecapture pipes and fault reporter
 #   4   + IO80211Controller::start()
-#   5   + trace file opened (first VFS call), then stop
+#   5   + start:4 checkpoint, then stop
 #   6   + PCI bring-up (pciInit)
 #   7   + radio bring-up (hwBringUp)
 #   8   + WCL command gate, before the skywalk attach
@@ -23,10 +23,11 @@
 #  12   + skywalk start (sky:5)
 #  13   full bring-up
 #
-# From stage 5 on the driver rewrites its breadcrumbs to
+# From stage 2 on the driver rewrites its breadcrumbs to
 #   /private/var/tmp/rtl8192ee-native.log
 # at every checkpoint, so after a crash the last line names the checkpoint
-# that faulted. Before stage 5 there is deliberately no file I/O at all.
+# that faulted. Stages 0 and 1 write no trace: nothing before start() touches
+# the VFS.
 #
 # Usage: tools/native-stage.sh N       # build stage N (0..13)
 #        tools/native-stage.sh full    # same as 13
