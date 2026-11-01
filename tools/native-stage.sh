@@ -14,7 +14,7 @@
 # Stage N stops after checkpoint N:
 #
 #   0   load/link only: init() returns false before IO80211Controller::init()
-#   1   IO80211Controller::init() ok, then stop before probe()/start()
+#   1   IO80211Controller::init() ok, then start() refuses at its entry
 #   2   start() entry, log only
 #   3   + corecapture pipes and fault reporter
 #   4   + IO80211Controller::start()

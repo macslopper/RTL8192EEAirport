@@ -561,6 +561,11 @@ public:
     IO80211FaultReporter      *fNativeFaultReporter;
     bool                       fNativeSnapshotsPipeStarted;
     bool                       fNativePower;
+    // Stage 1: init() completed, start() must refuse. Set at the end of
+    // init() instead of returning false there, because failing init() after
+    // IO80211Controller::init() succeeded leaves the family's controller
+    // behind and the later kmutil unload reboots the machine (0.12.6).
+    bool                       fNativeStopBeforeStart;
 
     // Native station state (no in-kext supplicant: macOS owns 802.11i).
     UInt8                      fNativeSsid[33];

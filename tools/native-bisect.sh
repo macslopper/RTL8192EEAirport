@@ -10,6 +10,12 @@
 # Stage 0 is deliberately harmless: the bundle links and loads, init() returns
 # false before IO80211Controller::init(), and there is no file I/O at all.
 #
+# Stage 1 stops in start(), not in init(): failing init() after
+# IO80211Controller::init() succeeded leaves the family's controller behind and
+# the next kmutil unload reboots the machine (0.12.6). If the box still dies at
+# an unload, the attempt file names it ("... (start)" without a following
+# "attempt ..." line).
+#
 # Usage: sudo tools/native-bisect.sh [first-stage]     (0..13, default 0)
 # If the machine reboots during the run, do NOT rerun the script: read
 #     cat /private/var/tmp/rtl8192ee-native.log
@@ -17,6 +23,7 @@
 set -u
 
 TRACE_FILE=/private/var/tmp/rtl8192ee-native.log
+ATTEMPT_FILE=/private/var/tmp/rtl8192ee-attempt.txt
 LOAD_DIR=/private/var/tmp
 NVRAM_VAR=rtlstage
 BUNDLE_ID=com.macslopper.RTL8192EEAirport
@@ -37,7 +44,7 @@ fi
 if [ -r "$TRACE_FILE" ] && [ "$FORCE" = 0 ]; then
     last="$(tail -1 "$TRACE_FILE")"
     case "$last" in
-        *"stage limit stops"*|*"stops before probe"*|*"load-only"*|*"start:11 registered"*)
+        *"stage limit stops"*|*"stops at start entry"*|*"load-only"*|*"start:11 registered"*)
             ;;
         *)
             echo "!! the last trace line does not look like a finished load:"
@@ -74,11 +81,22 @@ for n in $(seq "$START" 13); do
     nvram "$NVRAM_VAR=$n" || exit 1
     echo
     echo "=== stage $n (nvram $NVRAM_VAR=$n) ==="
+    # Mark the unload: a reboot between this marker and the load marker below
+    # is an unload fault, not a stage fault. The load truncates the file, so
+    # this line only survives a crash that happened here.
+    printf 'bisect unload %s stage=%s (start)\n' \
+        "$(date '+%F %T')" "$n" >> "$ATTEMPT_FILE" 2>/dev/null || true
     kmutil unload -b "$BUNDLE_ID" >/dev/null 2>&1 || true
     # Remove the previous stage's trace so "the driver wrote nothing" is
     # distinguishable from "the old file is still there".
     rm -f "$TRACE_FILE"
-    kmutil load -z -v -b "$BUNDLE_ID" > "$LOAD_DIR/rtl8192ee-load-$n.txt" 2>&1 || true
+    printf 'attempt %s uid=%s gate=%s stage=%s\n' \
+        "$(date '+%F %T')" "$(id -u)" "$n" "$n" \
+        > "$ATTEMPT_FILE" 2>/dev/null || true
+    kmutil load -z -v -b "$BUNDLE_ID" > "$LOAD_DIR/rtl8192ee-load-$n.txt" 2>&1
+    rc=$?
+    printf 'kmutil load exit=%d at %s\n' "$rc" "$(date '+%F %T')" \
+        >> "$ATTEMPT_FILE" 2>/dev/null || true
     grep -E "RTL8192EE|IO80211|error|failed|Error" \
         "$LOAD_DIR/rtl8192ee-load-$n.txt" | tail -20 || true
     if kextstat 2>/dev/null | grep -q "$BUNDLE_ID"; then

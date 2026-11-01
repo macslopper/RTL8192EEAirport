@@ -65,13 +65,13 @@ bool RTL8192EE::init(OSDictionary *properties) {
         return false;
 #ifdef RTL8192EE_NATIVE
     NTRACE("RTL8192EEAirport: init:1 super ok");
-    // Stage 1 proves IO80211Controller::init() itself and stops before
-    // probe()/start() can touch the controller.
-    if (stageLimit < 2) {
-        NTRACE("RTL8192EEAirport: init:2 stage %d stops before probe",
-               stageLimit);
-        return false;
-    }
+    // Stage 1 proves IO80211Controller::init() itself. It must NOT return
+    // false here: a failed init() after super::init() succeeded leaves the
+    // family's half-built controller behind, and the next kmutil unload
+    // reboots this machine with no panic report (0.12.6, gate 1: the load
+    // was fine, the unload at 01:10 reset the box). The stop is moved to
+    // the entry of start(), which goes through terminate()/free() and is
+    // the teardown path the superclass expects.
 #endif
     fPciDevice      = nullptr;
     fBar0Map        = nullptr;
@@ -96,6 +96,7 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fNativeCoreFaultReporter = nullptr;
     fNativeFaultReporter  = nullptr;
     fNativeSnapshotsPipeStarted = false;
+    fNativeStopBeforeStart = false;
 #endif
     fInterruptSrc   = nullptr;
     fInterruptArmed = false;
@@ -192,6 +193,16 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fConnectTxKr       = 0;
     fNotForUs          = 0;
     bzero(&fMacAddr, sizeof(fMacAddr));
+#ifdef RTL8192EE_NATIVE
+    // Stage 1 stops here, with init() completed. See the note above the
+    // removed init() early return: failing init() after super::init() makes
+    // the next unload reset the machine, so the stop happens in start().
+    if (stageLimit < 2) {
+        NTRACE("RTL8192EEAirport: init:2 stage %d stops at start entry",
+               stageLimit);
+        fNativeStopBeforeStart = true;
+    }
+#endif
     return true;
 }
 
@@ -220,6 +231,13 @@ IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
 
 bool RTL8192EE::start(IOService *provider) {
 #ifdef RTL8192EE_NATIVE
+    // Stage 1: init() completed but start() must not touch the controller.
+    // This is the only stop that fails a fully initialised instance, which
+    // is what makes the following kmutil unload safe.
+    if (fNativeStopBeforeStart) {
+        NTRACE("RTL8192EEAirport: stage 1 stops at start entry, init ok\n");
+        return false;
+    }
     // Numbered breadcrumbs. Each one also goes to
     // /private/var/tmp/rtl8192ee-native.log (NTRACE) once start:4 has enabled
     // the file: a fault here reboots this machine with no panic report and

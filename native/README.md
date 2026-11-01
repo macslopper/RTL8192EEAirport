@@ -335,7 +335,24 @@ therefore the superclass init, not the trace or the gate. Stages 0 and 1
 write no trace by design (no VFS yet), so the evidence there is
 `/private/var/tmp/rtl8192ee-attempt.txt` plus the machine surviving.
 
-## 0.12.5: the 12:23 crash left no trace at all
+## 0.12.7: live results, and the unload fault
+
+Live on 0.12.6, 2026-11-01:
+
+* Stage 0 loaded twice (00:36 and 00:41) and the machine survived: the gate lookup, the bundle load and a `false` from `init()` before `super::init()` are harmless.
+* Stage 1 loaded at 00:56 and the machine ran for 14 minutes with the gate read from `/options` (`rtlstage=1`): `IO80211Controller::init()` is not the fault, and the NVRAM gate works.
+* The stage-4 attempt never started. The machine rebooted at 01:10 while the gate-1 bundle was being **unloaded**: the attempt file still ended with the 00:56 line and no 01:10 line ever appeared.
+
+So the fault was the unload, not the load. Returning `false` from `init()` after `IO80211Controller::init()` succeeded leaves the family's half-built controller behind — the instance never goes through `terminate()`/`free()` — and destroying our kext's classes at unload trips over it. The same shape explains why gate 0 was safe to unload: `super::init()` never ran there.
+
+0.12.7 removes that shape: `init()` never fails after `super::init()`. Stage 1 sets `fNativeStopBeforeStart` and refuses at the entry of `start()`, the ordinary failed-start path that ends in `terminate()`/`free()`.
+
+Two evidence fixes came out of this:
+
+* `install_native.sh` and `tools/native-bisect.sh` append an unload marker to the attempt file before every unload, so an unload crash can no longer look like a load crash.
+* `rtlstage` disappeared from NVRAM across the 01:10 reboot while every other variable survived. The gate is re-set on every run (both scripts already do that); whether a clean reboot keeps it is untested, and `sudo nvram rtltest=7` before the next reboot answers it.
+
+Next: load gate 1, then unload it by hand. If the machine survives that, the walk can continue at stage 4 without reboots.
 
 ## 0.12.5: the 12:23 crash left no trace at all
 

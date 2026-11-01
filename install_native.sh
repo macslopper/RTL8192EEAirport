@@ -138,10 +138,11 @@ load_from_auxkc() {
         >> "$ATTEMPT_FILE" 2>/dev/null || true
     [ "$rc" -eq 0 ] || return 1
     kmutil load -z -v -P "$PERSONALITY" -b "$BUNDLE_ID" || true
-    # Gates 0 and 1 stop in init() by design: the bundle is loaded, but no
-    # instance exists to publish a controller. Do not call that a failure.
+    # Gate 0 stops in init() before super::init(); gate 1 stops at the entry
+    # of start(). Either way the bundle is loaded and no controller exists.
+    # Do not call that a failure.
     if [ "$gate" -lt 2 ] 2>/dev/null; then
-        echo "==> gate $gate: load-only, init() stops before probe by design"
+        echo "==> gate $gate: load-only, the driver stops before touching the controller"
         return 0
     fi
     # kextstat lists the bundle even when start() failed, so the useful
@@ -273,10 +274,21 @@ case "${1:-stage}" in
             # kextstat, and kmutil refuses to start it again until it is
             # unloaded. Always unload first; this also reloads a running
             # instance cleanly during a bisect.
+            #
+            # Record the unload before it runs: a crash here is an unload
+            # fault, not a load fault. The load below truncates this file,
+            # so the marker only survives if the unload is what killed the
+            # machine.
+            printf 'unload %s uid=%s bundle=%s (start)\n' \
+                "$(date '+%F %T')" "$(id -u)" "$current" \
+                >> "$ATTEMPT_FILE" 2>/dev/null || true
             echo "==> unloading $BUNDLE_ID $current before loading"
             kmutil unload -b "$BUNDLE_ID" 2>&1 || true
         fi
         if ethernet_loaded; then
+            printf 'unload %s uid=%s bundle=%s ethernet (start)\n' \
+                "$(date '+%F %T')" "$(id -u)" "$ETHERNET_ID" \
+                >> "$ATTEMPT_FILE" 2>/dev/null || true
             echo "==> unloading Ethernet-mode $ETHERNET_ID first"
             kmutil unload -b "$ETHERNET_ID" 2>&1 || true
         fi
