@@ -1105,6 +1105,11 @@ void RTL8192EE::nativeReleaseLogs() {
     OSSafeReleaseNULL(fNativeSnapshotsPipe);
     OSSafeReleaseNULL(fNativeDataPathPipe);
     OSSafeReleaseNULL(fNativeLogPipe);
+    // getWorkLoop() (native) returns fNativeWorkQueue first and falls back to
+    // fWorkLoop; clear that alias before dropping the last reference, or a
+    // failed start leaves getWorkLoop() handing out a freed queue.
+    if (fWorkLoop == (IOWorkLoop *)fNativeWorkQueue)
+        fWorkLoop = nullptr;
     OSSafeReleaseNULL(fNativeWorkQueue);
 }
 

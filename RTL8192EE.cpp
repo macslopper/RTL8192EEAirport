@@ -260,15 +260,16 @@ bool RTL8192EE::start(IOService *provider) {
     NTRACE("RTL8192EEAirport: start:2 logs ready\n");
     if (stageLimit < 4) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:2\n");
-        nativeReleaseLogs();
-        return false;
+        // Route through fail:, which drops the corecapture pipes and the work
+        // queue only after super::stop(): the base still consults
+        // getLogger()/getWorkQueue() while it tears down, so releasing them
+        // first (as this branch used to) hands it null or freed objects.
+        goto fail;
     }
 #endif
     if (!super::start(provider)) {
         NTRACE("RTL8192EE: super::start failed");
-#ifdef RTL8192EE_NATIVE
-        nativeReleaseLogs();
-#endif
+        // Same reason: stop() releases them, after super::stop().
         return false;
     }
 #ifdef RTL8192EE_NATIVE
