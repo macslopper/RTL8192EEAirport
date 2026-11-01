@@ -247,33 +247,23 @@ always starts at `=== RTL8192EEAirport native load ===` and its last line
 names the phase that faulted; a *missing* trace means the load died before
 start:4.
 
-The same build reads its bisect gate from NVRAM, through the device tree
-`/options` node — no file, no VFS call, so it is safe in `init()`:
+The bisect stage is fixed at build time, `-DRTL_NATIVE_STAGE=N`:
 
-    sudo nvram rtlstage=6                   # stop after checkpoint 6
-    sudo kmutil unload -b com.macslopper.RTL8192EEAirport
+    ./build-native.sh --stage 6          # or: tools/native-stage.sh 6
+    sudo ./install_native.sh stage       # stages it; exit 28 means "reboot"
+    # reboot
     sudo ./install_native.sh load
 
-    sudo tools/native-stage.sh full         # 13, full bring-up
-    sudo tools/native-stage.sh safe         # 0, load only (deletes the gate)
-    tools/native-stage.sh status            # gate, last attempt, last trace
+    ./build-native.sh --stage 13         # full bring-up
+    ./build-native.sh --stage 0          # load only (the default)
+    tools/native-stage.sh status         # built stage, last attempt, last trace
 
-`nvram` sets the property on `/options` live, so a gate change needs neither a
-reboot nor a restaging. The variable is read with
-`IORegistryEntry::fromPath("/options", gIODTPlane)`: the pexpert
-`DTLookupEntry()` API is not exported to kexts, so kmutil would reject a load
-that used it. `tools/native-stage.sh status` prints whether the kernel can
-see the variable at all.
-
-OpenCore rewrites `boot-args` from `config.plist` at every boot on this
-machine, so a runtime `nvram boot-args=... rtlstage=N` is discarded on the
-next start; `rtlstage=N` in `boot-args` is still parsed as a fallback for a
-machine whose boot loader does preserve it.
+The stage is stamped into the built bundle's `Info.plist` as `RTLNativeStage`, so `install_native.sh` reports the build it is about to load instead of guessing. It is deliberately not a runtime knob: NVRAM and `boot-args` on this machine belong to OpenCore, and 0.12.6 lost `rtlstage` from NVRAM across a crash reboot, which is exactly the kind of silent change that makes a crash hard to read. A build nobody prepared defaults to stage 0 and stops before the hardware, and an out-of-range value is treated the same way rather than clamped up to the full bring-up.
 
 Stage N stops after checkpoint N:
 
      0 load/link only, init() returns false before IO80211Controller::init()
-     1 IO80211Controller::init() ok, before probe()/start()
+     1 IO80211Controller::init() ok, then start() refuses at its entry
      2 start() entry (log only)      3 corecapture pipes/reporter
      4 IO80211Controller::start()    5 trace file opened (first VFS call)
      6 PCI bring-up (pciInit)        7 radio bring-up (hwBringUp)
@@ -281,16 +271,34 @@ Stage N stops after checkpoint N:
     10 sky:2 IO80211 attachInterface 11 sky:3 BSD attach
     12 sky:5 skywalk start           13 full bring-up
 
-There is no "off": a missing variable means stage 0. 0.12.4 treated a
-missing gate as the full bring-up, so a load after `native-stage.sh off` went
-straight at the hardware; 0.12.5 made the unprepared load harmless instead.
-0.12.6 also treats an out-of-range value (14, or a mistyped 99) as stage 0
-rather than clamping up to the full bring-up, so a corrupted gate cannot turn
-a gated load into a hardware run.
+Because the stage is compiled in, a stage change costs one rebuild, one restage and one reboot. Stages below 5 write no trace by design, so their only evidence is the attempt file plus the machine surviving; from stage 5 the trace names the faulting checkpoint.
 
-`tools/native-bisect.sh` walks stages 0..13 in one run, unloading and
-reloading between them. If the machine reboots during the walk, do not rerun
-it: read `/private/var/tmp/rtl8192ee-native.log` and the last-attempt file.
+## 0.12.8: the stage is compiled in, no runtime gate
+
+OpenCore owns `boot-args` and NVRAM on this machine, and 0.12.6 lost `rtlstage` from NVRAM across the 01:10 crash reboot while every other variable survived. A gate that can disappear between two loads is worse than no gate: it makes a crash ambiguous, and it was the reason the gate-1 result had to be reconstructed from the attempt file at all.
+
+0.12.8 removes the runtime gate. `nativeStageLimit()` returns `RTL_NATIVE_STAGE`, a build-time constant (default 0, 13 = full); the `/options` reader and its ASCII/big-endian parser are gone, and so is `tools/native-bisect.sh`, whose premise was unload-and-reload in one boot. `build-native.sh --stage N` compiles the stage and stamps `RTLNativeStage` into the bundle's `Info.plist`; `tools/native-stage.sh N` wraps it and `tools/native-stage.sh status` shows the built stage, the last attempt and the last trace.
+
+The unload fault described below is unaffected by this: stage 1 still refuses in `start()`, not in `init()`.
+
+## 0.12.7: live results, and the unload fault
+
+Live on 0.12.6, 2026-11-01:
+
+* Stage 0 loaded twice (00:36 and 00:41) and the machine survived: the gate lookup, the bundle load and a `false` from `init()` before `super::init()` are harmless.
+* Stage 1 loaded at 00:56 and the machine ran for 14 minutes with the gate read from `/options` (`rtlstage=1`): `IO80211Controller::init()` is not the fault, and the NVRAM gate works.
+* The stage-4 attempt never started. The machine rebooted at 01:10 while the gate-1 bundle was being **unloaded**: the attempt file still ended with the 00:56 line and no 01:10 line ever appeared.
+
+So the fault was the unload, not the load. Returning `false` from `init()` after `IO80211Controller::init()` succeeded leaves the family's half-built controller behind — the instance never goes through `terminate()`/`free()` — and destroying our kext's classes at unload trips over it. The same shape explains why gate 0 was safe to unload: `super::init()` never ran there.
+
+0.12.7 removes that shape: `init()` never fails after `super::init()`. Stage 1 sets `fNativeStopBeforeStart` and refuses at the entry of `start()`, the ordinary failed-start path that ends in `terminate()`/`free()`.
+
+Two evidence fixes came out of this:
+
+* `install_native.sh` appends an unload marker to the attempt file before every unload, so an unload crash can no longer look like a load crash.
+* `rtlstage` disappeared from NVRAM across the 01:10 reboot while every other variable survived. That is the reason 0.12.8 drops the NVRAM gate instead of re-setting it on every run.
+
+Superseded by 0.12.8 for the gate; the unload fix stands.
 
 ## 0.12.6: the stage-1 crash, and no VFS before start:4
 
@@ -315,9 +323,9 @@ them, and 0.12.5 would have made it worse by reading the gate file inside
   hardware.
 * **Stages renumbered 0..13** to make room for that checkpoint. Stage 0 is
   now the gate lookup alone, stage 1 adds `IO80211Controller::init()`. The
-  gate is `nvram rtlstage=N` (ASCII or big-endian integer, OSData or
-  OSString), and `tools/native-stage.sh`, `tools/native-bisect.sh` and
-  `install_native.sh` all read the same variable.
+  gate was `nvram rtlstage=N` (ASCII or big-endian integer, OSData or
+  OSString); 0.12.8 replaced it with the build-time `RTL_NATIVE_STAGE`, so the
+  paragraphs below describe the 0.12.6 mechanism, not the current one.
 * The gate is resolved with `IORegistryEntry::fromPath("/options",
   gIODTPlane)`. The pexpert `DTLookupEntry()` call used in the first draft of
   this revision links but does not resolve: kmutil lists it as unexported, so
@@ -334,25 +342,6 @@ survives; stage 5 that the first VFS write survives. A crash at stage 1 is
 therefore the superclass init, not the trace or the gate. Stages 0 and 1
 write no trace by design (no VFS yet), so the evidence there is
 `/private/var/tmp/rtl8192ee-attempt.txt` plus the machine surviving.
-
-## 0.12.7: live results, and the unload fault
-
-Live on 0.12.6, 2026-11-01:
-
-* Stage 0 loaded twice (00:36 and 00:41) and the machine survived: the gate lookup, the bundle load and a `false` from `init()` before `super::init()` are harmless.
-* Stage 1 loaded at 00:56 and the machine ran for 14 minutes with the gate read from `/options` (`rtlstage=1`): `IO80211Controller::init()` is not the fault, and the NVRAM gate works.
-* The stage-4 attempt never started. The machine rebooted at 01:10 while the gate-1 bundle was being **unloaded**: the attempt file still ended with the 00:56 line and no 01:10 line ever appeared.
-
-So the fault was the unload, not the load. Returning `false` from `init()` after `IO80211Controller::init()` succeeded leaves the family's half-built controller behind — the instance never goes through `terminate()`/`free()` — and destroying our kext's classes at unload trips over it. The same shape explains why gate 0 was safe to unload: `super::init()` never ran there.
-
-0.12.7 removes that shape: `init()` never fails after `super::init()`. Stage 1 sets `fNativeStopBeforeStart` and refuses at the entry of `start()`, the ordinary failed-start path that ends in `terminate()`/`free()`.
-
-Two evidence fixes came out of this:
-
-* `install_native.sh` and `tools/native-bisect.sh` append an unload marker to the attempt file before every unload, so an unload crash can no longer look like a load crash.
-* `rtlstage` disappeared from NVRAM across the 01:10 reboot while every other variable survived. The gate is re-set on every run (both scripts already do that); whether a clean reboot keeps it is untested, and `sudo nvram rtltest=7` before the next reboot answers it.
-
-Next: load gate 1, then unload it by hand. If the machine survives that, the walk can continue at stage 4 without reboots.
 
 ## 0.12.5: the 12:23 crash left no trace at all
 

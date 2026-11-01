@@ -134,6 +134,16 @@ struct RTL8192EEDebug {
 void RTL8192EENativeTrace(const char *fmt, ...);
 void RTL8192EENativeTraceReset();
 void RTL8192EENativeTraceEnable();
+
+// Bisect stage, fixed at build time: -DRTL_NATIVE_STAGE=N stops the driver
+// after checkpoint N (13 is the full bring-up). It is deliberately not a
+// runtime knob: NVRAM is managed by OpenCore on this machine and a runtime
+// gate that silently disappeared mid-run already cost one misread crash.
+// The default is 0, so a build nobody prepared stops before the hardware
+// instead of starting a radio by accident.
+#ifndef RTL_NATIVE_STAGE
+#define RTL_NATIVE_STAGE 0
+#endif
 #endif
 
 class RTL8192EE : public RTL8192EE_BASE {
@@ -510,10 +520,9 @@ public:
     IOCommandGate *  getNativeGate() const { return fNativeGate; }
 
     // Native request helpers (RTL8192EEAirport.cpp).
-    // rtlstage=N bisect: each start() phase stops at stage N so a crash can
-    // be attributed without a readable panic log. The gate is read from NVRAM
-    // (device tree /options, then the boot-arg), so it can be changed without
-    // a reboot or a restaging, and without a VFS call in init(). 13 = full.
+    // RTL_NATIVE_STAGE (fixed at build time, see above) stops start() after
+    // checkpoint N so a crash can be attributed without a readable panic log.
+    // 13 = full bring-up, 0 = load-only.
     int              nativeStageLimit();
     bool             nativeInitLogs();
     bool             nativeCreateLogPipe();

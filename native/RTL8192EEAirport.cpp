@@ -892,86 +892,6 @@ static int  gNativeTraceLen = 0;
 // matching path must not touch the VFS.
 static bool gNativeTraceFile = false;
 
-// Decodes the gate value from the property bytes. "nvram rtlstage=5" stores
-// the ASCII byte '5'; OpenCore and typed NVRAM writers store a big-endian
-// integer instead, so accept both. A leading zero byte can only be a typed
-// integer: an ASCII number never starts with NUL, and reading 0x00000035 as
-// the ASCII digit '5' would silently turn stage 53 into stage 5.
-static bool rtlNativeParseGate(const unsigned char *p, unsigned int len,
-                               int *out) {
-    if (p == NULL || len == 0)
-        return false;
-    bool binaryWidth = (len == 1 || len == 2 || len == 4 || len == 8);
-    if (binaryWidth && p[0] == 0) {
-        unsigned long long val = 0;
-        for (unsigned int i = 0; i < len; i++)
-            val = (val << 8) | p[i];
-        if (val > 1000000ULL)
-            return false;
-        *out = (int)val;
-        return true;
-    }
-    int v = 0;
-    bool digits = false;
-    bool printable = false;
-    for (unsigned int i = 0; i < len; i++) {
-        if (p[i] >= '0' && p[i] <= '9') {
-            v = v * 10 + (p[i] - '0');
-            digits = true;
-            if (v > 1000000)
-                break;
-        } else if (digits) {
-            break;
-        } else if (p[i] != ' ' && p[i] != '\t' && p[i] != 0) {
-            // Not an ASCII number: try the binary form below.
-            if (p[i] >= 0x20 && p[i] < 0x7F)
-                printable = true;
-            break;
-        }
-    }
-    if (digits) {
-        *out = v;
-        return true;
-    }
-    if (!printable && binaryWidth) {
-        unsigned long long val = 0;
-        for (unsigned int i = 0; i < len; i++)
-            val = (val << 8) | p[i];
-        if (val <= 1000000ULL) {
-            *out = (int)val;
-            return true;
-        }
-    }
-    return false;
-}
-
-// Reads an integer NVRAM variable from the device tree /options node. This is
-// the same node AppleEFINVRAM updates when the user runs "nvram name=value",
-// so the gate is runtime-settable without a reboot and without a file read.
-// The node is reached through the IORegistry, not the pexpert DTLookupEntry()
-// API: that API is not exported to kexts (kmutil reports it unresolved),
-// while IORegistryEntry::fromPath() is part of com.apple.kpi.iokit.
-// AppleEFINVRAM publishes a value as OSString when it is a known string
-// variable and as OSData otherwise, so both types are accepted.
-static bool rtlNativeOptionInt(const char *name, int *out) {
-    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
-    if (!options)
-        return false;
-    OSObject *prop = options->getProperty(name);
-    bool ok = false;
-    if (OSData *data = OSDynamicCast(OSData, prop)) {
-        ok = rtlNativeParseGate(
-            (const unsigned char *)data->getBytesNoCopy(),
-            data->getLength(), out);
-    } else if (OSString *str = OSDynamicCast(OSString, prop)) {
-        const char *c = str->getCStringNoCopy();
-        ok = rtlNativeParseGate((const unsigned char *)c,
-                                c ? (unsigned int)strlen(c) : 0, out);
-    }
-    options->release();
-    return ok;
-}
-
 void RTL8192EENativeTrace(const char *fmt, ...) {
     char line[320];
     va_list ap;
@@ -1032,27 +952,22 @@ extern "C" void RTL8192EEAirportKextLoadMarker(void) {
     IOLog("RTL8192EEAirport: kmod_start reached, bundle linked\n");
 }
 
+// Bisect stage, fixed at build time (-DRTL_NATIVE_STAGE=N, see RTL8192EE.h).
+// The default is 0, so a build nobody prepared stops before the hardware. An
+// out-of-range value is treated the same way rather than clamped up to the
+// full bring-up, so a typo in the build command cannot start a radio run.
 int RTL8192EE::nativeStageLimit() {
-    int stage = 0;
-    const char *source = "safe default";
-    if (rtlNativeOptionInt("rtlstage", &stage)) {
-        source = "NVRAM rtlstage";
-    } else if (PE_parse_boot_argn("rtlstage", &stage, sizeof(stage))) {
-        source = "boot-arg";
-    } else {
-        stage = 0;
-    }
-    // No gate anywhere means the safest gate, never the full path: a load
-    // nobody prepared must stop before the hardware, not crash the machine.
-    // An out-of-range value is treated the same way rather than clamped up
-    // to the full bring-up, so a corrupted or mistyped gate cannot turn a
-    // gated load into a hardware run.
+    static int logged = -1;
+    int stage = RTL_NATIVE_STAGE;
     if (stage < 0 || stage > 13) {
-        IOLog("RTL8192EEAirport: gate %d out of range 0..13 from %s, using 0\n",
-              stage, source);
+        IOLog("RTL8192EEAirport: stage %d out of range 0..13, using 0\n",
+              stage);
         stage = 0;
     }
-    IOLog("RTL8192EEAirport: stage limit %d from %s\n", stage, source);
+    if (logged != stage) {
+        logged = stage;
+        IOLog("RTL8192EEAirport: stage limit %d (build time)\n", stage);
+    }
     return stage;
 }
 

@@ -13,6 +13,10 @@
 #   3. `kmutil load -b com.macslopper.RTL8192EEAirport` loads it from the AuxKC.
 # Ad-hoc signing requires -z (SIP kext signing is off).
 #
+# The bisect stage is compiled into the bundle: build it with
+#     ./build-native.sh --stage N     (or tools/native-stage.sh N)
+# before staging. There is no runtime gate.
+#
 # IMPORTANT: the native and Ethernet bundles match the same PCI device
 # (10EC:818B). Unload com.hackintosh.RTL8192EE before loading this one; the
 # native personality has the higher probe score, but a live Ethernet instance
@@ -38,22 +42,28 @@ STAGE="$PWD/build-native/RTL8192EEAirport.kext"
 KEXT="$PWD/RTL8192EEAirport.kext"
 AUXKC="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' native/Info.plist 2>/dev/null || echo "?")"
-# The driver's own evidence channel: an NVRAM gate (read through the device
-# tree, no file I/O), a crash-surviving trace, and the record of the last
-# load attempt.
-NVRAM_VAR=rtlstage
+# The driver's own evidence channel: a stage compiled into the bundle, a
+# crash-surviving trace, and the record of the last load attempt.
 TRACE_FILE="/private/var/tmp/rtl8192ee-native.log"
 ATTEMPT_FILE="/private/var/tmp/rtl8192ee-attempt.txt"
 
 die() { echo "error: $*" >&2; exit 1; }
 
-# The gate lives in NVRAM; the driver reads it through the device tree.
-# "nvram name" prints "name<TAB>value", so strip the name, not just spaces.
+# The bisect stage is fixed at build time and stamped into the bundle's
+# Info.plist by build-native.sh; there is no runtime gate. Read the staged copy
+# first: it is what went into the AuxKC.
 gate_value() {
-    local v
-    v="$(nvram "$NVRAM_VAR" 2>/dev/null |
-         sed -n "s/^$NVRAM_VAR[[:space:]]*//p" | tr -d '[:space:]')"
-    echo "${v:-0}"
+    local plist v
+    for plist in "$KEXT/Contents/Info.plist" "$STAGE/Contents/Info.plist"; do
+        [ -r "$plist" ] || continue
+        v="$(/usr/libexec/PlistBuddy -c 'Print :RTLNativeStage' \
+             "$plist" 2>/dev/null)"
+        if [ -n "$v" ]; then
+            echo "$v"
+            return
+        fi
+    done
+    echo "unknown"
 }
 
 require_root() {
@@ -77,7 +87,7 @@ ethernet_loaded() {
 show_state() {
     echo "==> kextstat:"
     kextstat 2>/dev/null | grep -E "$BUNDLE_ID|$ETHERNET_ID" || echo "    (none loaded)"
-    echo "==> stage gate: $(gate_value) (nvram $NVRAM_VAR)"
+    echo "==> build stage: $(gate_value) (compile-time)"
     echo "==> native trace (tail of $TRACE_FILE):"
     if [ -r "$TRACE_FILE" ]; then
         tail -8 "$TRACE_FILE" | sed 's/^/    /'
@@ -257,7 +267,7 @@ case "${1:-stage}" in
     load)
         require_root load
         gate="$(gate_value)"
-        echo "==> stage gate: $gate  (nvram $NVRAM_VAR)"
+        echo "==> build stage: $gate (compile-time)"
         if [ -r "$ATTEMPT_FILE" ]; then
             echo "==> last load attempt:"
             sed 's/^/    /' "$ATTEMPT_FILE"
@@ -314,7 +324,7 @@ case "${1:-stage}" in
         require_root diag
         echo "==> boot-args: $(nvram boot-args 2>/dev/null |
             sed -n 's/^boot-args[[:space:]]*//p')"
-        echo "==> stage gate: $(gate_value)  (nvram $NVRAM_VAR)"
+        echo "==> build stage: $(gate_value) (compile-time)"
         if [ -r "$ATTEMPT_FILE" ]; then
             echo "==> last load attempt:"
             sed 's/^/    /' "$ATTEMPT_FILE"

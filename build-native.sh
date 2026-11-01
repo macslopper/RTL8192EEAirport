@@ -7,7 +7,10 @@
 # and renames the class to RTL8192EEAirport so both bundles can coexist in
 # the AuxKC without an OSMetaClass name collision.
 #
-# Usage: ./build-native.sh [--clean]
+# Usage: ./build-native.sh [--clean] [--stage N]
+#   --stage N  build the bisect stage N (0..13, default 0 = load-only).
+#              The stage is compiled in (-DRTL_NATIVE_STAGE) and stamped into
+#              the bundle's Info.plist so the installer can report it.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -28,11 +31,33 @@ fi
 
 BUILD="$SCRIPT_DIR/build-native"
 KEXT="$BUILD/RTL8192EEAirport.kext"
+STAGE=0
 
-if [ "${1:-}" = "--clean" ]; then
-  rm -rf "$BUILD"
-  echo "cleaned"
-  exit 0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --clean)
+      rm -rf "$BUILD"
+      echo "cleaned"
+      exit 0
+      ;;
+    --stage)
+      [ $# -ge 2 ] || { echo "error: --stage needs a value 0..13" >&2; exit 1; }
+      STAGE="$2"
+      shift 2
+      ;;
+    *)
+      echo "error: unknown argument '$1' (usage: $0 [--clean] [--stage N])" >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$STAGE" in
+  ''|*[!0-9]*) echo "error: stage '$STAGE' is not a number 0..13" >&2; exit 1 ;;
+esac
+if [ "$STAGE" -lt 0 ] || [ "$STAGE" -gt 13 ]; then
+  echo "error: stage $STAGE out of range 0..13" >&2
+  exit 1
 fi
 
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
@@ -101,6 +126,7 @@ CXXFLAGS=(
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT
   -D__PRIVATE_SPI__
   -DRTL8192EE_NATIVE
+  -DRTL_NATIVE_STAGE=$STAGE
   -DRTL8192EE=RTL8192EEAirport
   # Both personalities ship the same UserClient. Rename it in the native
   # bundle so the two kexts cannot race to register one OSMetaClass name.
@@ -137,6 +163,10 @@ clang++ -arch x86_64 -bundle -mkernel -fapple-kext -nostdlib \
   -o "$KEXT/Contents/MacOS/RTL8192EEAirport"
 
 cp "$SCRIPT_DIR/native/Info.plist" "$KEXT/Contents/Info.plist"
+# Stamp the compiled stage so install_native.sh and the README can name the
+# build without guessing. It is an ordinary extra plist key; kmutil ignores it.
+/usr/libexec/PlistBuddy -c "Add :RTLNativeStage integer $STAGE" \
+    "$KEXT/Contents/Info.plist"
 cp "$FW_BIN" "$KEXT/Contents/Resources/rtl8192eefw.bin"
 
 # A library that exports a needed symbol but is absent from
@@ -148,6 +178,7 @@ cp "$FW_BIN" "$KEXT/Contents/Resources/rtl8192eefw.bin"
 
 echo ""
 echo "Built: $KEXT"
+echo "Stage: $STAGE (0 = load-only, 13 = full bring-up)"
 file "$KEXT/Contents/MacOS/RTL8192EEAirport"
 echo ""
 echo "Validate with:"
