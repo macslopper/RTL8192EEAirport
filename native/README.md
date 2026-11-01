@@ -187,6 +187,16 @@ IO80211Controller ioreg subtree, the interface list and the last two minutes
 of `airportd` IO80211 logging. `sudo ./install_native.sh diag` prints the same
 evidence read-only, so a boot can be diagnosed without staging anything again.
 
+`sudo ./install_native.sh probe` runs the same load from the same AuxKC build
+but copies the kernel message buffer to `/private/var/tmp/rtl8192ee-probe/kernel.log`
+every second while `kmutil` runs, and `sync`s it. A stage that wedges the
+machine leaves no panic report, no `panic-info` and no unified log — the
+kernel mirror is memory-only and `logd` stops with userspace — so this is the
+only channel that still has the `IOLog` lines naming the step that did not
+return after the machine is powered down and rebooted. It reads the buffer
+through `dmesg` (a direct `sysctl` read of `kern.msgbuf`), not through `logd`,
+and refuses to load at all if the buffer cannot be read.
+
 ## 2026-10-31 work-loop unification (likely instant-panic fix)
 
 Comparing this driver with the upstream macOS 26 WCL controller

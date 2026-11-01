@@ -3,6 +3,7 @@
 #
 #   ./install_native.sh            # build/sign/stage, then load if already staged
 #   ./install_native.sh load       # after reboot: load the staged kext from AuxKC
+#   ./install_native.sh probe      # same load, kernel buffer copied to disk every second
 #   ./install_native.sh unload     # unload the live kext
 #   ./install_native.sh diag       # read-only: where did start() stop?
 #
@@ -47,6 +48,10 @@ VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' native/Info.plist 2>/
 # load path was what reset the machine.
 TRACE_FILE="/private/var/tmp/rtl8192ee-native.log"
 ATTEMPT_FILE="/private/var/tmp/rtl8192ee-attempt.txt"
+# probe mode keeps a live copy of the kernel message buffer on disk, because a
+# stage that wedges the machine leaves no panic report and no unified log.
+PROBE_DIR="/private/var/tmp/rtl8192ee-probe"
+PROBE_LOG="$PROBE_DIR/kernel.log"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -165,6 +170,162 @@ dump_start_diagnostics() {
 
 controller_present() {
     ioreg -r -c IO80211Controller -l 2>/dev/null | grep -q "IO80211"
+}
+
+# Unload whatever holds the device so the new build can actually be started:
+# a start() that returned false still leaves the bundle in kextstat, and the
+# Ethernet personality owns the PCI device. Both unloads are recorded before
+# they run, so a death here is not misread as a load fault.
+prepare_for_load() {
+    local current
+    current="$(loaded_version)"
+    if [ -n "$current" ]; then
+        printf 'unload %s uid=%s bundle=%s (start)\n' \
+            "$(date '+%F %T')" "$(id -u)" "$current" \
+            >> "$ATTEMPT_FILE" 2>/dev/null || true
+        sync
+        echo "==> unloading $BUNDLE_ID $current before loading"
+        kmutil unload -b "$BUNDLE_ID" 2>&1 || true
+    fi
+    if ethernet_loaded; then
+        printf 'unload %s uid=%s bundle=%s ethernet (start)\n' \
+            "$(date '+%F %T')" "$(id -u)" "$ETHERNET_ID" \
+            >> "$ATTEMPT_FILE" 2>/dev/null || true
+        sync
+        echo "==> unloading Ethernet-mode $ETHERNET_ID first"
+        kmutil unload -b "$ETHERNET_ID" 2>&1 || true
+    fi
+}
+
+# The AuxKC must hold exactly the bundle staged on disk, or the attempt file
+# labels one build while the kernel runs another.
+require_staged_build() {
+    local aux aux_u want_u
+    aux="$(aux_version)"
+    if [ -z "$aux" ]; then
+        die "the AuxKC has no $BUNDLE_ID; run the staging flow and reboot first"
+    fi
+    [ "$aux" = "$VER" ] || \
+        die "the AuxKC has $aux, expected $VER; stage the new build and reboot first"
+    aux_u="$(aux_uuid)"
+    want_u="$(kext_uuid "$KEXT")"
+    [ -n "$aux_u" ] && [ "$aux_u" = "$want_u" ] || \
+        die "the AuxKC holds UUID ${aux_u:-none}, the staged bundle is ${want_u:-none}; run stage again and reboot"
+}
+
+# Copy whatever the kernel message buffer gained since the last call. dmesg
+# reads that buffer straight from the kernel, so it needs no logd: it is the
+# one channel still usable when the load path has stopped userspace. The
+# buffer is a ring, so a changed first line means it wrapped and the whole
+# buffer is the new content.
+sample_kernel_buffer() {
+    local cur="$PROBE_DIR/buf.cur" prev="$PROBE_DIR/buf.prev"
+    local n m k
+    dmesg 2>/dev/null > "$cur" || return 0
+    n="$(wc -l < "$cur" | tr -d ' ')"
+    k=1
+    if [ -s "$prev" ] && [ "$(head -1 "$cur")" = "$(head -1 "$prev")" ]; then
+        m="$(wc -l < "$prev" | tr -d ' ')"
+        if [ "$n" -gt "$m" ]; then
+            k=$((m + 1))
+        else
+            k=0
+        fi
+    fi
+    if [ "$k" -gt 0 ] && [ "$n" -ge "$k" ]; then
+        printf -- '--- %s buffer %s lines\n' "$(date '+%T')" "$n" >> "$PROBE_LOG"
+        tail -n "+$k" "$cur" >> "$PROBE_LOG" 2>/dev/null || true
+    fi
+    cp "$cur" "$prev" 2>/dev/null || true
+}
+
+# True while a pid exists and is not a zombie. kill -0 also succeeds for a
+# zombie, which would keep the sampler spinning after kmutil returned.
+process_running() {
+    local s
+    s="$(ps -o state= -p "$1" 2>/dev/null | tr -d ' ')"
+    [ -n "$s" ] && [ "${s#Z}" = "$s" ]
+}
+
+# One instrumented load. A stage that wedges the machine leaves no panic
+# report and no unified log entry - the kernel mirror keeps the messages only
+# in memory and logd stops with userspace - so a post-mortem finds nothing.
+# This copies the kernel message buffer to a synced file every second while
+# kmutil runs. If the machine then has to be powered down, the file already
+# holds the last IOLog lines, which name the base step that did not return.
+probe_load() {
+    local gate pid rc i extra
+    mkdir -p "$PROBE_DIR"
+    : > "$PROBE_LOG"
+    rm -f "$PROBE_DIR/buf.cur" "$PROBE_DIR/buf.prev" "$PROBE_DIR/load.out"
+    gate="$(gate_value)"
+    printf 'attempt %s uid=%s gate=%s bundle=%s probe=1\n' \
+        "$(date '+%F %T')" "$(id -u)" "$gate" "$VER" \
+        > "$ATTEMPT_FILE" 2>/dev/null || true
+    {
+        printf 'probe %s stage=%s bundle=%s uuid=%s\n' \
+            "$(date '+%F %T')" "$gate" "$VER" "$(kext_uuid "$KEXT")"
+        printf 'boottime %s\n' "$(sysctl -n kern.boottime 2>/dev/null)"
+        printf 'boot-args %s\n' \
+            "$(nvram boot-args 2>/dev/null | sed -n 's/^boot-args[[:space:]]*//p')"
+        printf 'loaded-before %s\n' "$(loaded_version)"
+    } >> "$PROBE_LOG" 2>/dev/null
+    sync
+    echo "==> probe log: $PROBE_LOG"
+    echo "==> loading in the background; the kernel buffer is copied to disk every second"
+    echo "    if the machine stops responding, power it down and read that file after the reboot"
+
+    # Second channel, in case IOLog does not reach kern.msgbuf on this build:
+    # logd's own kernel stream, in a separate process and file, so a hung
+    # logd cannot stall the buffer sampler.
+    : > "$PROBE_DIR/logd.log"
+    /usr/bin/log stream --style compact --predicate 'process == "kernel"' \
+        >> "$PROBE_DIR/logd.log" 2>/dev/null &
+    local lpid=$!
+
+    kmutil load -z -v -b "$BUNDLE_ID" > "$PROBE_DIR/load.out" 2>&1 &
+    pid=$!
+    i=0
+    extra=0
+    # Half-second cadence: the base can wedge a few hundred milliseconds into
+    # start(), and a one-second gap can be the difference between having the
+    # last IOLog line on disk and not having it.
+    while [ "$i" -lt 600 ]; do
+        i=$((i + 1))
+        sleep 0.5
+        sample_kernel_buffer
+        sync
+        if process_running "$pid"; then
+            if [ "$i" -eq 40 ]; then
+                printf -- '--- t+20s: kmutil still running\n' >> "$PROBE_LOG"
+                ps -Ao pid,stat,wchan,comm 2>/dev/null |
+                    grep -E 'kmutil|kextd' >> "$PROBE_LOG" 2>/dev/null || true
+                sync
+            fi
+        else
+            extra=$((extra + 1))
+            [ "$extra" -ge 5 ] && break
+        fi
+    done
+    kill "$lpid" 2>/dev/null || true
+    wait "$pid"
+    rc=$?
+    printf 'kmutil load exit=%d at %s\n' "$rc" "$(date '+%F %T')" \
+        >> "$ATTEMPT_FILE" 2>/dev/null || true
+    {
+        printf -- '--- kmutil load exit=%d at %s\n' "$rc" "$(date '+%T')"
+        printf -- '--- load.out:\n'
+        sed 's/^/    /' "$PROBE_DIR/load.out" 2>/dev/null || true
+        printf -- '--- logd kernel stream (last 60 lines):\n'
+        tail -60 "$PROBE_DIR/logd.log" 2>/dev/null || true
+        printf -- '--- unified log, kernel process, last 3m:\n'
+        /usr/bin/log show --last 3m --style compact \
+            --predicate 'process == "kernel"' 2>/dev/null | tail -60
+        printf -- '--- state:\n'
+        dump_start_diagnostics
+    } >> "$PROBE_LOG" 2>/dev/null
+    sync
+    return "$rc"
 }
 
 load_from_auxkc() {
@@ -345,54 +506,42 @@ case "${1:-stage}" in
         if auxkc_newer_than_boot; then
             die "the AuxKC was staged after this boot; reboot first, or the previous stage will run"
         fi
-        gate="$(gate_value)"
-        echo "==> build stage: $gate (compile-time)"
+        echo "==> build stage: $(gate_value) (compile-time)"
         if [ -r "$ATTEMPT_FILE" ]; then
             echo "==> last load attempt:"
             sed 's/^/    /' "$ATTEMPT_FILE"
         fi
         echo "==> native trace: disabled since 0.12.10 (the file write was the crash)"
-        current="$(loaded_version)"
-        if [ -n "$current" ]; then
-            # A start() that returned false still leaves the bundle in
-            # kextstat, and kmutil refuses to start it again until it is
-            # unloaded. Always unload first; this also reloads a running
-            # instance cleanly during a bisect.
-            #
-            # Record the unload before it runs: a crash here is an unload
-            # fault, not a load fault. The load below truncates this file,
-            # so the marker only survives if the unload is what killed the
-            # machine.
-            printf 'unload %s uid=%s bundle=%s (start)\n' \
-                "$(date '+%F %T')" "$(id -u)" "$current" \
-                >> "$ATTEMPT_FILE" 2>/dev/null || true
-            sync
-            echo "==> unloading $BUNDLE_ID $current before loading"
-            kmutil unload -b "$BUNDLE_ID" 2>&1 || true
-        fi
-        if ethernet_loaded; then
-            printf 'unload %s uid=%s bundle=%s ethernet (start)\n' \
-                "$(date '+%F %T')" "$(id -u)" "$ETHERNET_ID" \
-                >> "$ATTEMPT_FILE" 2>/dev/null || true
-            sync
-            echo "==> unloading Ethernet-mode $ETHERNET_ID first"
-            kmutil unload -b "$ETHERNET_ID" 2>&1 || true
-        fi
-        aux="$(aux_version)"
-        if [ -z "$aux" ]; then
-            die "the AuxKC has no $BUNDLE_ID; run the staging flow and reboot first"
-        fi
-        [ "$aux" = "$VER" ] || \
-            die "the AuxKC has $aux, expected $VER; stage the new build and reboot first"
-        # Same version, different stage: the AuxKC and the staged bundle must
-        # be the same binary, or the attempt file would label the wrong stage.
-        aux_u="$(aux_uuid)"
-        want_u="$(kext_uuid "$KEXT")"
-        [ -n "$aux_u" ] && [ "$aux_u" = "$want_u" ] || \
-            die "the AuxKC holds UUID ${aux_u:-none}, the staged bundle is ${want_u:-none}; run stage again and reboot"
+        prepare_for_load
+        require_staged_build
         if ! load_from_auxkc; then
             die "load from the AuxKC failed (see the kernel messages above); if $VER is new, stage it and reboot first"
         fi
+        show_state
+        ;;
+    probe)
+        # Same load, but the kernel buffer is copied to disk while it runs, so
+        # a stage that wedges the machine still leaves the IOLog lines that
+        # name the step it died in. Reuses the build already in the AuxKC: no
+        # rebuild, no restage, no reboot before the attempt.
+        require_root probe
+        if auxkc_newer_than_boot; then
+            die "the AuxKC was staged after this boot; reboot first, or the previous stage will run"
+        fi
+        echo "==> build stage: $(gate_value) (compile-time)"
+        if [ -r "$ATTEMPT_FILE" ]; then
+            echo "==> last load attempt:"
+            sed 's/^/    /' "$ATTEMPT_FILE"
+        fi
+        echo "==> native trace: disabled since 0.12.10 (the file write was the crash)"
+        if ! dmesg 2>/dev/null | head -1 | grep -q .; then
+            die "cannot read the kernel message buffer (dmesg); the probe would capture nothing"
+        fi
+        echo "==> kernel buffer readable, last line:"
+        dmesg 2>/dev/null | tail -1 | sed 's/^/    /'
+        prepare_for_load
+        require_staged_build
+        probe_load || true
         show_state
         ;;
     unload)
@@ -418,6 +567,6 @@ case "${1:-stage}" in
         dump_start_diagnostics
         ;;
     *)
-        die "usage: $0 [stage|load|unload|diag]"
+        die "usage: $0 [stage|load|probe|unload|diag]"
         ;;
 esac
