@@ -12,8 +12,11 @@
 #   1   IO80211Controller::init() ok, then start() refuses at its entry
 #   2   start:1 entry (stage gate + IOLog breadcrumbs only), then stop
 #   3   + corecapture pipes and fault reporter
-#   4   + IO80211Controller::start()
-#   5   + start:4 checkpoint, then stop
+#   4   + IO80211Controller::start() with getLogger() null: the controller
+#       monitor must refuse, so start() returns false before the command
+#       gate, the timers and the frame pool (bisects the start() prologue)
+#   5   + IO80211Controller::start() with the real logger, then the teardown
+#       of that started controller (super::stop)
 #   6   + PCI bring-up (pciInit)
 #   7   + radio bring-up (hwBringUp)
 #   8   + WCL command gate, before the skywalk attach

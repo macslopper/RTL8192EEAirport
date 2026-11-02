@@ -266,8 +266,24 @@ bool RTL8192EE::start(IOService *provider) {
         // first (as this branch used to) hands it null or freed objects.
         goto fail;
     }
+    if (stageLimit == 4)
+        NTRACE("RTL8192EEAirport: start:4 no-logger diagnostic, super::start must refuse\n");
 #endif
     if (!super::start(provider)) {
+#ifdef RTL8192EE_NATIVE
+        if (stageLimit == 4) {
+            // Expected: createIOReporters() found no logger, the controller
+            // monitor refused to build, and start() returned false before
+            // the command gate, the timers, the RNG agent and the frame
+            // pool. Surviving to the "bail" line below means the prologue
+            // and the monitor's logger check are not the reset.
+            NTRACE("RTL8192EEAirport: start:4 no-logger bail, super::start refused\n");
+            // No nativeReleaseLogs() here: the base stored the null logger
+            // in its process-global slot and the instance never started, so
+            // free() owns the teardown. Every restage reboots anyway.
+            return false;
+        }
+#endif
         NTRACE("RTL8192EE: super::start failed");
         // Same reason: stop() releases them, after super::stop().
         return false;
@@ -275,28 +291,24 @@ bool RTL8192EE::start(IOService *provider) {
 #ifdef RTL8192EE_NATIVE
     NTRACE("RTL8192EEAirport: start:3 super::start ok\n");
     if (stageLimit == 4) {
-        // The reset this stage causes leaves nothing behind: no panic report,
-        // no panic-info, no unified log. The only channel that survives it is
-        // install_native.sh probe, which copies the kernel buffer to disk
-        // every 0.5 s - so the breadcrumb above must stay readable for more
-        // than one sample. Hold here for two seconds, then mark the moment
-        // the teardown starts. One load then says which side the reset is on:
-        // a last line of "start:4 teardown begins" means super::start() was
-        // fine and super::stop() on a started controller is what dies; a last
-        // line of "start:3 super::start ok" means it dies inside
-        // super::start() before returning.
+        // A null logger is supposed to make createIOReporters() fail. If
+        // start() succeeds anyway, the monitor does not need a logger and
+        // this build's premise is wrong; say so rather than trust a silent
+        // success and leave a half-built controller running.
+        NTRACE("RTL8192EEAirport: start:4 UNEXPECTED super::start ok with no logger\n");
+        return true;
+    }
+    if (stageLimit == 5) {
+        // Hold for two seconds after super::start() returns so the probe's
+        // live kernel-log stream has the start:3 breadcrumb on disk before
+        // the teardown runs. The reset itself leaves no panic report and no
+        // unified log entry on disk, and IOLog never reaches kern.msgbuf, so
+        // a line that has not been streamed and synced is a line lost.
         IOSleep(2000);
-        NTRACE("RTL8192EEAirport: start:4 teardown begins\n");
+        NTRACE("RTL8192EEAirport: start:5 teardown begins\n");
     }
-    if (stageLimit < 5) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:3\n");
-        goto fail;
-    }
-    // start:4 has no call of its own; it stays so the stage numbers match the
-    // table in native/README.md and tools/native-stage.sh.
-    NTRACE("RTL8192EEAirport: start:4 checkpoint\n");
     if (stageLimit < 6) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:4\n");
+        NTRACE("RTL8192EEAirport: stage limit stops in the stage-5 teardown\n");
         goto fail;
     }
 #endif

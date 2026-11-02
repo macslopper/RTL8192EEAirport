@@ -814,6 +814,19 @@ IO80211SkywalkInterface *RTL8192EE::getPrimarySkywalkInterface() {
 }
 
 CCLogStream *RTL8192EE::getLogger() const {
+#ifdef RTL8192EE_NATIVE
+    // Stage 4 diagnostic. With no logger IO80211ControllerMonitor cannot be
+    // built, so IO80211Controller::createIOReporters() returns 0xe00002bc
+    // and IO80211Controller::start() bails before the command gate, the
+    // reporter timers, the RNG agent and the frame pool. If the machine
+    // survives this load, the prologue of start() and the monitor's
+    // null-logger check are innocent and the reset lives in what follows;
+    // if it resets, it is in the prologue or in monitor creation, before any
+    // of our objects is used. fNativeLogger still exists; it is simply not
+    // handed to the base.
+    if (nativeStageLimit() == 4)
+        return nullptr;
+#endif
     return fNativeLogger;
 }
 
@@ -883,7 +896,7 @@ extern "C" void RTL8192EEAirportKextLoadMarker(void) {
 // The default is 0, so a build nobody prepared stops before the hardware. An
 // out-of-range value is treated the same way rather than clamped up to the
 // full bring-up, so a typo in the build command cannot start a radio run.
-int RTL8192EE::nativeStageLimit() {
+int RTL8192EE::nativeStageLimit() const {
     static int logged = -1;
     int stage = RTL_NATIVE_STAGE;
     if (stage < 0 || stage > 13) {

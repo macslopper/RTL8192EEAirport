@@ -523,7 +523,7 @@ public:
     // RTL_NATIVE_STAGE (fixed at build time, see above) stops start() after
     // checkpoint N so a crash can be attributed without a readable panic log.
     // 13 = full bring-up, 0 = load-only.
-    int              nativeStageLimit();
+    int              nativeStageLimit() const;
     bool             nativeInitLogs();
     bool             nativeCreateLogPipe();
     bool             nativeCreateDataPathPipe();

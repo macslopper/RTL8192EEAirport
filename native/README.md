@@ -286,7 +286,8 @@ Stage N stops after checkpoint N:
      0 load/link only, init() returns false before IO80211Controller::init()
      1 IO80211Controller::init() ok, then start() refuses at its entry
      2 start:1 (stage gate + IOLog only)  3 corecapture pipes/reporter
-     4 IO80211Controller::start()    5 start:4 checkpoint
+     4 super::start() with getLogger() null (must refuse)
+     5 super::start() with the real logger, then teardown
      6 PCI bring-up (pciInit)        7 radio bring-up (hwBringUp)
      8 WCL command gate              9 sky:1 attach
     10 sky:2 IO80211 attachInterface 11 sky:3 BSD attach
@@ -294,7 +295,7 @@ Stage N stops after checkpoint N:
 
 Because the stage is compiled in, a stage change costs one rebuild, one restage and one reboot. No stage writes a trace file; the load path has no VFS call at all since 0.12.10.
 
-Stage 4 holds for two seconds between `super::start()` returning true and the teardown that follows it. The hold exists so `install_native.sh probe` is guaranteed to have the `start:3 super::start ok` breadcrumb on disk before anything resets the machine: the sampler copies the kernel buffer every 0.5 s, and without a pause the reset can win the race and leave nothing to read. With it, one load separates three candidates by its last line: `start:2 logs ready` means the reset is inside `super::start()`, `start:3 super::start ok` alone means it happened during the hold (so in something `super::start()` started asynchronously, on our work queue), and `start:4 teardown begins` means it is in `super::stop()` on a controller that did start, or in the release that follows it.
+Stage 4 is now the first bisect inside `IO80211Controller::start()`. The keeper build (the old stage 4) reset the machine with the controller kept and no teardown, and the probe proved the reset is synchronous with the load: no `IOLog` line of the driver survived, not in the unified log and not in `kern.msgbuf` (on this kernel `IOLog` is `os_log` plus the console, never the message buffer; `kprintf` goes to the serial console only). Stage 4 therefore hands the base a null `getLogger()`: `IO80211ControllerMonitor` cannot be built, `createIOReporters()` returns `0xe00002bc`, and `start()` returns false before the command gate, the reporter timers, the RNG agent and the frame pool. If that load survives, the prologue of `start()` and the monitor's null-logger check are innocent and the reset is in what follows; if it resets, it is before the first reporter. Stage 5 keeps a real logger, holds for two seconds after `super::start()` returns, and then runs the teardown, so a surviving load separates "start() itself resets the machine" from "the teardown resets it".
 
 ## 0.12.10: the trace write was the crash
 
