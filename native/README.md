@@ -285,6 +285,8 @@ Stage N stops after checkpoint N:
 
 Because the stage is compiled in, a stage change costs one rebuild, one restage and one reboot. No stage writes a trace file; the load path has no VFS call at all since 0.12.10.
 
+Stage 4 holds for two seconds between `super::start()` returning true and the teardown that follows it. The hold exists so `install_native.sh probe` is guaranteed to have the `start:3 super::start ok` breadcrumb on disk before anything resets the machine: the sampler copies the kernel buffer every 0.5 s, and without a pause the reset can win the race and leave nothing to read. With it, one load separates three candidates by its last line: `start:2 logs ready` means the reset is inside `super::start()`, `start:3 super::start ok` alone means it happened during the hold (so in something `super::start()` started asynchronously, on our work queue), and `start:4 teardown begins` means it is in `super::stop()` on a controller that did start, or in the release that follows it.
+
 ## 0.12.10: the trace write was the crash
 
 Stage 1 (0.12.9, UUID `E6E33648`) loaded at 15:38:47 and the machine survived:

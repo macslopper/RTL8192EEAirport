@@ -274,6 +274,20 @@ bool RTL8192EE::start(IOService *provider) {
     }
 #ifdef RTL8192EE_NATIVE
     NTRACE("RTL8192EEAirport: start:3 super::start ok\n");
+    if (stageLimit == 4) {
+        // The reset this stage causes leaves nothing behind: no panic report,
+        // no panic-info, no unified log. The only channel that survives it is
+        // install_native.sh probe, which copies the kernel buffer to disk
+        // every 0.5 s - so the breadcrumb above must stay readable for more
+        // than one sample. Hold here for two seconds, then mark the moment
+        // the teardown starts. One load then says which side the reset is on:
+        // a last line of "start:4 teardown begins" means super::start() was
+        // fine and super::stop() on a started controller is what dies; a last
+        // line of "start:3 super::start ok" means it dies inside
+        // super::start() before returning.
+        IOSleep(2000);
+        NTRACE("RTL8192EEAirport: start:4 teardown begins\n");
+    }
     if (stageLimit < 5) {
         NTRACE("RTL8192EEAirport: stage limit stops after start:3\n");
         goto fail;
