@@ -214,10 +214,12 @@ require_staged_build() {
 }
 
 # Copy whatever the kernel message buffer gained since the last call. dmesg
-# reads that buffer straight from the kernel, so it needs no logd: it is the
-# one channel still usable when the load path has stopped userspace. The
-# buffer is a ring, so a changed first line means it wrapped and the whole
-# buffer is the new content.
+# reads that buffer straight from the kernel, so it needs no logd. It does
+# *not* carry IOLog on this build: IOLog is os_log plus the console only, so
+# the driver's own breadcrumbs never appear here. The sampler is kept because
+# the buffer still shows matching, PCI and corecapture messages. The buffer is
+# a ring, so a changed first line means it wrapped and the whole buffer is the
+# new content.
 sample_kernel_buffer() {
     local cur="$PROBE_DIR/buf.cur" prev="$PROBE_DIR/buf.prev"
     local n m k
@@ -248,11 +250,12 @@ process_running() {
 }
 
 # One instrumented load. A stage that wedges the machine leaves no panic
-# report and no unified log entry - the kernel mirror keeps the messages only
-# in memory and logd stops with userspace - so a post-mortem finds nothing.
-# This copies the kernel message buffer to a synced file every second while
-# kmutil runs. If the machine then has to be powered down, the file already
-# holds the last IOLog lines, which name the base step that did not return.
+# report and no unified log entry: IOLog reaches os_log and the console but
+# never kern.msgbuf, and logd loses the last seconds before a hard reset.
+# This runs a live `log stream` through a helper that fsyncs every line as it
+# arrives, and copies the kernel message buffer every half second for the
+# messages that do go there (matching, PCI, corecapture). If the machine then
+# has to be powered down, both files already hold what arrived before it.
 probe_load() {
     local gate pid rc i extra
     mkdir -p "$PROBE_DIR"
@@ -275,12 +278,25 @@ probe_load() {
     echo "==> loading in the background; the kernel buffer is copied to disk every second"
     echo "    if the machine stops responding, power it down and read that file after the reboot"
 
-    # Second channel, in case IOLog does not reach kern.msgbuf on this build:
-    # logd's own kernel stream, in a separate process and file, so a hung
-    # logd cannot stall the buffer sampler.
+    # Second channel: logd's live kernel stream. This is the only channel
+    # that can carry the driver's IOLog breadcrumbs while the load is
+    # running. `log stream` block-buffers its stdout when that stdout is a
+    # pipe, which is how the previous probe lost every line of a load that
+    # reset; the helper writes and fsyncs each line as it arrives instead.
+    # When the helper dies the pipe closes and log(1) exits on SIGPIPE.
     : > "$PROBE_DIR/logd.log"
-    /usr/bin/log stream --style compact --predicate 'process == "kernel"' \
-        >> "$PROBE_DIR/logd.log" 2>/dev/null &
+    /usr/bin/python3 - "$PROBE_DIR/logd.log" <<'PY' >/dev/null 2>&1 &
+import os, subprocess, sys
+
+out = open(sys.argv[1], 'ab', buffering=0)
+proc = subprocess.Popen(
+    ['/usr/bin/log', 'stream', '--style', 'compact',
+     '--predicate', 'process == "kernel"'],
+    stdout=subprocess.PIPE, bufsize=0)
+for line in proc.stdout:
+    out.write(line)
+    os.fsync(out.fileno())
+PY
     local lpid=$!
 
     kmutil load -z -v -b "$BUNDLE_ID" > "$PROBE_DIR/load.out" 2>&1 &

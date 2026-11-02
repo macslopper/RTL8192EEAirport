@@ -188,14 +188,23 @@ of `airportd` IO80211 logging. `sudo ./install_native.sh diag` prints the same
 evidence read-only, so a boot can be diagnosed without staging anything again.
 
 `sudo ./install_native.sh probe` runs the same load from the same AuxKC build
-but copies the kernel message buffer to `/private/var/tmp/rtl8192ee-probe/kernel.log`
-every second while `kmutil` runs, and `sync`s it. A stage that wedges the
-machine leaves no panic report, no `panic-info` and no unified log — the
-kernel mirror is memory-only and `logd` stops with userspace — so this is the
-only channel that still has the `IOLog` lines naming the step that did not
-return after the machine is powered down and rebooted. It reads the buffer
-through `dmesg` (a direct `sysctl` read of `kern.msgbuf`), not through `logd`,
-and refuses to load at all if the buffer cannot be read.
+and keeps two things on disk in `/private/var/tmp/rtl8192ee-probe/` while
+`kmutil` runs. `logd.log` is a live `log stream` for `process == "kernel"`
+piped through a helper that writes and `fsync`s every line as it arrives —
+`log stream` block-buffers its stdout when that stdout is a pipe, which is how
+an earlier probe lost every line of a load that reset. `kernel.log` copies the
+kernel message buffer every half second and `sync`s it, and holds the messages
+that do go there (matching, PCI, corecapture). A stage that resets the machine
+leaves no panic report and no `panic-info`, and `logd` itself stops with
+userspace, so neither file can be written by `logd` after the fact: what is on
+disk is what the helper had already synced.
+
+The buffer is *not* a channel for the driver's own breadcrumbs on this kernel.
+Disassembling `/System/Library/Kernels/kernel` shows `IOLog` calling
+`os_log_with_args` and then `console_write`, never `kern.msgbuf`, and
+`kprintf` going to the serial console only. So `dmesg` can never carry an
+`RTL8192EE` line, and `probe` still refuses to start if the buffer cannot be
+read because that failure also blinds the matching and PCI messages.
 
 ## 2026-10-31 work-loop unification (likely instant-panic fix)
 
