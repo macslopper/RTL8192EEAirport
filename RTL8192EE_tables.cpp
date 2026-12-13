@@ -88,7 +88,7 @@ bool RTL8192EE::checkTableCondition(UInt32 cond) {
 }
 
 void RTL8192EE::applyBbArray(const UInt32 *a, unsigned nPairs, const char *name) {
-    unsigned applied = 0, skipped = 0;
+    unsigned applied = 0;
     unsigned n = nPairs * 2;
     unsigned i = 0;
     while (i + 1 < n) {
@@ -102,7 +102,6 @@ void RTL8192EE::applyBbArray(const UInt32 *a, unsigned nPairs, const char *name)
             while (i + 1 < n && a[i + 1] != 0xDEAD)
                 i += 2;
             i += 2;
-            skipped++;
         } else {
             i += 2;
             while (i + 1 < n && a[i + 1] != 0xDEAD &&
@@ -173,7 +172,7 @@ bool RTL8192EE::bbTables() {
     UInt8 sec[8];
     if (efuseReadSection(23, sec)) {
         UInt8 cap = (UInt8)(sec[1] & 0x3F); // EEPROM_XTAL_92E = 0xB9
-        bbWrite(REG_MAC_PHY_CTRL, 0xFFF000, cap | (cap << 6));
+        bbWrite(REG_MAC_PHY_CTRL, 0xFFF000, (UInt32)cap | ((UInt32)cap << 6));
         IOLog("RTL8192EE: crystal cap 0x%02x from EFUSE\n", cap);
     } else {
         IOLog("RTL8192EE: crystal cap unreadable, keeping default\n");

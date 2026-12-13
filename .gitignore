@@ -4,6 +4,8 @@
 # Build output and generated sources
 build/
 build-native/
+MacKernelSDK/
+backup/
 *.o
 *.dSYM/
 

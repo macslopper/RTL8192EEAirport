@@ -15,36 +15,11 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.12.10</string>
+	<string>1.0.0</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>0.12.10</string>
-	<key>OSBundleRequired</key>
-	<string>Network-Root</string>
-	<key>OSBundleLibraries</key>
-	<dict>
-		<key>com.apple.kpi.bsd</key>
-		<string>12.0.0</string>
-		<key>com.apple.kpi.iokit</key>
-		<string>12.0.0</string>
-		<key>com.apple.kpi.libkern</key>
-		<string>12.0.0</string>
-		<key>com.apple.kpi.mach</key>
-		<string>12.0.0</string>
-		<key>com.apple.kpi.unsupported</key>
-		<string>12.0.0</string>
-		<key>com.apple.iokit.IONetworkingFamily</key>
-		<string>3.4</string>
-		<key>com.apple.iokit.IO80211Family</key>
-		<string>1.5.0</string>
-		<key>com.apple.iokit.IOPCIFamily</key>
-		<string>2.9</string>
-		<key>com.apple.driver.corecapture</key>
-		<string>1.0.4</string>
-		<key>com.apple.iokit.IOSkywalkFamily</key>
-		<string>1.0</string>
-	</dict>
+	<string>1.0.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>RTL8192EEAirport</key>
@@ -57,17 +32,40 @@
 			<string>IODefaultMatchCategory</string>
 			<key>IONameMatch</key>
 			<string>pci10ec,818b</string>
+			<key>IONetworkRootType</key>
+			<string>airport</string>
 			<key>IOPCIMatch</key>
 			<string>0x818B10EC</string>
 			<key>IOProbeScore</key>
-			<integer>500</integer>
+			<integer>0</integer>
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
-			<key>IONetworkRootType</key>
-			<string>airport</string>
 			<key>Model</key>
 			<string>Realtek RTL8192EE 802.11n PCIe (native IO80211)</string>
 		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.driver.corecapture</key>
+		<string>1.0.4</string>
+		<key>com.apple.iokit.IO80211Family</key>
+		<string>1.5.0</string>
+		<key>com.apple.iokit.IONetworkingFamily</key>
+		<string>3.4</string>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>2.9</string>
+		<key>com.apple.iokit.IOSkywalkFamily</key>
+		<string>1.0</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>12.0.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>12.0.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>12.0.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>12.0.0</string>
+		<key>com.apple.kpi.unsupported</key>
+		<string>12.0.0</string>
 	</dict>
 </dict>
 </plist>

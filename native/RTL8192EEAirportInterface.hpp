@@ -178,11 +178,7 @@ public:
     virtual IOReturn getAWDL_RSDB_CAPS(apple80211_rsdb_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getTKO_DUMP(apple80211_tko_dump *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-#ifdef AIRPORT_WCL
     virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *data) AIRPORT_SKYWALK_OVERRIDE { return getSUPPORTED_CHANNELS(data); }
-#else
-    virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *data) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-#endif
     virtual IOReturn getBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getTRAP_INFO(apple80211_trap_info_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -483,10 +479,15 @@ public:
     virtual IOReturn setOS_ELIGIBILITY(apple80211_os_eligibility*) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setTX_MODE_CONFIG(apple80211_tx_mode_config*) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setMITIGATE_INTERFERENCE(apple80211_mitigate_interference*) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setMacAddress(mloAddrArray &) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+    virtual IOReturn setMacAddress(mloAddrArray &) AIRPORT_SKYWALK_OVERRIDE;
     virtual SInt32 setInterfaceEnable(bool enable) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn enable(unsigned int) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn disable(unsigned int) AIRPORT_SKYWALK_OVERRIDE;
+    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual void free() APPLE_KEXT_OVERRIDE;
+
+    bool prepareRegistrationInfo();
+    void releaseRegistrationInfo();
     
 #ifdef AIRPORT_WCL
     bool initWCL();
@@ -543,6 +544,9 @@ private:
 
 private:
     RTL8192EE *instance;
+
+    IOSkywalkNetworkInterface::RegistrationInfo  *fOwnedNetRegInfo;
+    IOSkywalkEthernetInterface::RegistrationInfo *fOwnedEthRegInfo;
 
     bool      fScanReported;
     bool      fLastJoinOk;

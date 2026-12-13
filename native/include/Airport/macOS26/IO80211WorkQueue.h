@@ -32,7 +32,10 @@ public:
     virtual int commandSleep(void*, unsigned long long);
     virtual void commandWakeup(void*);
 private: uint8_t _layout[0x50 - sizeof(IOWorkLoop)];
-public: static IO80211WorkQueue *workQueue();
+public:
+    static IO80211WorkQueue *workQueue();
+    static IO80211WorkQueue *getDefaultWorkQueue();
+    static void setDefaultWorkQueue(IO80211WorkQueue *);
 };
 static_assert(sizeof(IO80211WorkQueue) == 0x50, "WCL ABI size");
 #endif

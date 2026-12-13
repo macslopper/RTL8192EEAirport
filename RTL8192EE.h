@@ -122,29 +122,9 @@ struct RTL8192EEDebug {
     UInt32 rxWp;       // HW write pointer extracted from rxReg
     UInt32 rduCount;   // total RDU interrupts
     UInt32 resyncs;    // RX ring watchdog recoveries
-    // v0.10.12 RX race/stall diagnostics
     UInt32 rxWaitTimeouts; // desc pointer moved before descriptor published
     UInt32 rokStalls;      // ROK interrupts that drained zero frames
 };
-
-#ifdef RTL8192EE_NATIVE
-// Breadcrumbs for a boot that survives. IOLog reaches the unified log, but the
-// kernel mirror lags and loses the last second before a hard reset, so these
-// lines are not crash evidence; the stage bisect uses binary survival plus the
-// synced attempt file from install_native.sh. No VFS and no os_log here: the
-// trace file that earlier versions wrote from start() was itself the crash.
-void RTL8192EENativeTrace(const char *fmt, ...);
-
-// Bisect stage, fixed at build time: -DRTL_NATIVE_STAGE=N stops the driver
-// after checkpoint N (13 is the full bring-up). It is deliberately not a
-// runtime knob: NVRAM is managed by OpenCore on this machine and a runtime
-// gate that silently disappeared mid-run already cost one misread crash.
-// The default is 0, so a build nobody prepared stops before the hardware
-// instead of starting a radio by accident.
-#ifndef RTL_NATIVE_STAGE
-#define RTL_NATIVE_STAGE 0
-#endif
-#endif
 
 class RTL8192EE : public RTL8192EE_BASE {
     OSDeclareDefaultStructors(RTL8192EE);
@@ -288,7 +268,11 @@ public:
     virtual bool          init(OSDictionary *properties) APPLE_KEXT_OVERRIDE;
     virtual void          free() APPLE_KEXT_OVERRIDE;
     virtual IOService *   probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+    virtual bool          attach(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual bool          start(IOService *provider) APPLE_KEXT_OVERRIDE;
+#ifdef RTL8192EE_NATIVE
+    virtual bool          willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
+#endif
     virtual void          stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual IOReturn      newUserClient(task_t owningTask, void *securityID,
                                         UInt32 type,
@@ -505,10 +489,10 @@ public:
     virtual IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *iface,
                                        apple80211_debug_command *data) APPLE_KEXT_OVERRIDE;
     virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
-    // The macOS 26 WCL base calls commandSleep/commandWakeup/
-    // enableAllInterrupts through getWorkLoop(); those slots only exist on
-    // IO80211WorkQueue, so getWorkLoop() (declared above) returns that
-    // object in the native build instead of a plain IOWorkLoop.
+    // createWorkLoop()/getWorkLoop() answer with a plain IOWorkLoop, exactly
+    // like the Ethernet personality; getWorkQueue() answers with the separate
+    // IO80211WorkQueue. Sharing one object between those two roles is what
+    // killed stage 5 (2026-11-11 23:03), so keep them distinct.
     virtual bool     createWorkQueue() APPLE_KEXT_OVERRIDE;
     virtual IO80211WorkQueue *getWorkQueue() const APPLE_KEXT_OVERRIDE;
     virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
@@ -520,10 +504,6 @@ public:
     IOCommandGate *  getNativeGate() const { return fNativeGate; }
 
     // Native request helpers (RTL8192EEAirport.cpp).
-    // RTL_NATIVE_STAGE (fixed at build time, see above) stops start() after
-    // checkpoint N so a crash can be attributed without a readable panic log.
-    // 13 = full bring-up, 0 = load-only.
-    int              nativeStageLimit() const;
     bool             nativeInitLogs();
     bool             nativeCreateLogPipe();
     bool             nativeCreateDataPathPipe();
@@ -539,6 +519,11 @@ public:
                                 const UInt8 *bssid, UInt32 channel);
     void             nativeLinkUp(bool up);
     void             nativePostLinkEvent(bool up, UInt32 reason);
+    void             wclPost(IO80211SkywalkInterface *ifp, unsigned int msg,
+                             void *data, unsigned long len, bool isSendToWcl);
+    static IOReturn  wclPostGated(OSObject *owner, void *arg0, void *arg1,
+                                  void *arg2, void *arg3);
+    void             ensureNativeRxReady();
     SInt32           nativeSetInterfaceEnable(bool enable);
     virtual IOReturn setPowerState(unsigned long powerStateOrdinal,
                                    IOService *device) APPLE_KEXT_OVERRIDE;
@@ -548,6 +533,8 @@ public:
                                    const UInt8 *rsnIe, UInt32 rsnLen);
     void             nativeWclScanComplete();
     void             beaconWatchdog();
+    void             nativePostLqmUpdate(UInt32 beacons, UInt32 txFrames,
+                                         UInt32 rxFrames);
     void             nativeWclJoinComplete(bool ok, UInt16 reason);
     void             nativePostDriverAvailable(bool ready);
     static void      nativeWclScanThread(void *arg);
@@ -570,14 +557,12 @@ public:
     IO80211FaultReporter      *fNativeFaultReporter;
     bool                       fNativeSnapshotsPipeStarted;
     bool                       fNativePower;
-    // Stage 1: init() completed, start() must refuse. Set at the end of
-    // init() instead of returning false there, because failing init() after
-    // IO80211Controller::init() succeeded leaves the family's controller
-    // behind and the later kmutil unload reboots the machine (0.12.6).
-    bool                       fNativeStopBeforeStart;
+    volatile bool              fNativeStopping;
+    bool                       fNativeDriverAnnounced;
 
     // Native station state (no in-kext supplicant: macOS owns 802.11i).
     UInt8                      fNativeSsid[33];
+    IOEthernetAddress          fNativeHwMacAddr;
     UInt8                      fNativeSsidLen;
     UInt8                      fNativeBssid[6];
     UInt32                     fNativeChannel;
@@ -602,6 +587,8 @@ public:
     UInt32                     fApBeacons;
     UInt32                     fLastApBeacons;
     UInt32                     fBeaconIdle;
+    UInt32                     fLastLqmTx;
+    UInt32                     fLastLqmRx;
 
     friend class RTL8192EEAirportInterface;
 #endif

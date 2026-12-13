@@ -12,6 +12,7 @@
 #include <IOKit/network/IOOutputQueue.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <libkern/OSByteOrder.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <sys/kpi_mbuf.h>
@@ -25,15 +26,10 @@ extern const UInt32 gRTL8192EEFwLen;
 
 #ifdef RTL8192EE_NATIVE
 #define super IO80211Controller
-// NTRACE is IOLog on both personalities. On this machine IOLog does reach the
-// unified log, but the kernel mirror loses the last second before a hard reset,
-// so a crash is bisected by the binary surviving a load plus the attempt file
-// install_native.sh writes, not by these lines.
-#define NTRACE(...) RTL8192EENativeTrace(__VA_ARGS__)
 #else
 #define super IOEthernetController
-#define NTRACE(...) IOLog(__VA_ARGS__)
 #endif
+
 OSDefineMetaClassAndStructors(RTL8192EE, RTL8192EE_BASE);
 
 // File-scope counters (constant-init, kext-safe).
@@ -44,33 +40,33 @@ static UInt32 gNotForUs = 0;
 static UInt32 gRxDeliver = 0;
 static UInt32 gWpaRxTrace = 0;
 
+// IOPCIDevice::detachFromChild() marks the nub "needing hardware reset"
+// unless the nub carries pci-skip-rematch-reset; the next
+// IOPCIDevice::getResources() then performs that reset. This card advertises
+// no Function Level Reset, so IOPCIFamily falls back to a hot reset, which is
+// a real hardware event on this machine (pci10ec,818b, 2026-11-02 22:56:12;
+// the reset itself completed, but it is a several-hundred-ms stall in the
+// handover that buys nothing). The property is read when a child detaches, so
+// it must already be on the nub at that moment: whichever personality owns
+// the device sets it here, and every later detach in the same boot skips the
+// reset. It lives on the IOPCIDevice object, so one call per boot is enough;
+// a reboot clears the flag and the property together.
+static void armSkipRematchReset(IOService *provider) {
+    IOPCIDevice *nub = OSDynamicCast(IOPCIDevice, provider);
+    if (!nub)
+        return;
+    if (!nub->getProperty("pci-skip-rematch-reset"))
+        IOLog("RTL8192EE: arming pci-skip-rematch-reset on the PCI nub\n");
+    nub->setProperty("pci-skip-rematch-reset", kOSBooleanTrue);
+}
+
 // ---------------------------------------------------------------------------
 // IOService
 // ---------------------------------------------------------------------------
 
 bool RTL8192EE::init(OSDictionary *properties) {
-#ifdef RTL8192EE_NATIVE
-    int stageLimit = nativeStageLimit();
-    NTRACE("RTL8192EEAirport: init:0 stage %d", stageLimit);
-    // Stage 0 proves the bundle links and loads and nothing else: no
-    // IO80211 superclass call, no instance, no probe, no hardware.
-    if (stageLimit < 1) {
-        NTRACE("RTL8192EEAirport: init:0 load-only, super::init skipped");
-        return false;
-    }
-#endif
     if (!super::init(properties))
         return false;
-#ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: init:1 super ok");
-    // Stage 1 proves IO80211Controller::init() itself. It must NOT return
-    // false here: a failed init() after super::init() succeeded leaves the
-    // family's half-built controller behind, and the next kmutil unload
-    // reboots this machine with no panic report (0.12.6, gate 1: the load
-    // was fine, the unload at 01:10 reset the box). The stop is moved to
-    // the entry of start(), which goes through terminate()/free() and is
-    // the teardown path the superclass expects.
-#endif
     fPciDevice      = nullptr;
     fBar0Map        = nullptr;
     fRegs           = nullptr;
@@ -94,7 +90,15 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fNativeCoreFaultReporter = nullptr;
     fNativeFaultReporter  = nullptr;
     fNativeSnapshotsPipeStarted = false;
-    fNativeStopBeforeStart = false;
+    fNativeStopping = false;
+    fNativeDriverAnnounced = false;
+    // These four are dereferenced by nativeDetachSkywalk()/the fail path,
+    // which can run before the stage that would otherwise zero them. Kernel
+    // new zero-fills, but the teardown must not rely on that.
+    fAirIf          = nullptr;
+    fEthIf          = nullptr;
+    fNativeGate     = nullptr;
+    fBeaconTimer    = nullptr;
 #endif
     fInterruptSrc   = nullptr;
     fInterruptArmed = false;
@@ -192,187 +196,116 @@ bool RTL8192EE::init(OSDictionary *properties) {
     fNotForUs          = 0;
     bzero(&fMacAddr, sizeof(fMacAddr));
 #ifdef RTL8192EE_NATIVE
-    // Stage 1 stops here, with init() completed. See the note above the
-    // removed init() early return: failing init() after super::init() makes
-    // the next unload reset the machine, so the stop happens in start().
-    if (stageLimit < 2) {
-        NTRACE("RTL8192EEAirport: init:2 stage %d stops at start entry",
-               stageLimit);
-        fNativeStopBeforeStart = true;
-    }
+    bzero(&fNativeHwMacAddr, sizeof(fNativeHwMacAddr));
+    fLastLqmTx = 0;
+    fLastLqmRx = 0;
 #endif
     return true;
 }
 
 void RTL8192EE::free() {
-    // Resources are released in stop(); free() only drops our retains.
+    // Superclass free() tears down IONetworkController/IO80211Controller
+    // event sources and releases its own retains on fWorkLoop / work queue.
     super::free();
+#ifdef RTL8192EE_NATIVE
+    nativeReleaseLogs();
+    OSSafeReleaseNULL(fWorkLoop);
+#endif
+}
+
+bool RTL8192EE::attach(IOService *provider) {
+    return super::attach(provider);
 }
 
 IOService *RTL8192EE::probe(IOService *provider, SInt32 *score) {
+    // Before super::probe(): a probe that is followed by a refused start must
+    // not leave the nub armable for the next load in the same boot.
+    armSkipRematchReset(provider);
     IOService *res = super::probe(provider, score);
     if (!res)
         return nullptr;
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci)
         return res;
-#ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: probe match %04x:%04x score=%d",
-           pci->configRead16(kIOPCIConfigVendorID),
-           pci->configRead16(kIOPCIConfigDeviceID), score ? *score : -1);
-#endif
-    // Bump our probe score slightly so we win over any generic driver.
+    // The Ethernet personality keeps its +100 bump (0+100 at boot) while the
+    // native personality keeps score 0 so Ethernet wins by default if both sit
+    // in the AuxKC and native is the only match once Ethernet is unloaded.
+#ifndef RTL8192EE_NATIVE
     if (score)
         *score += 100;
+#endif
     return res;
 }
 
 bool RTL8192EE::start(IOService *provider) {
+    // First, before any detach can run: see armSkipRematchReset.
+    armSkipRematchReset(provider);
 #ifdef RTL8192EE_NATIVE
-    // Stage 1: init() completed but start() must not touch the controller.
-    // This is the only stop that fails a fully initialised instance, which
-    // is what makes the following kmutil unload safe.
-    if (fNativeStopBeforeStart) {
-        NTRACE("RTL8192EEAirport: stage 1 stops at start entry, init ok\n");
-        return false;
-    }
-    // Breadcrumb checkpoints, IOLog only. Each stage stops after checkpoint N;
-    // stage 13 is the full bring-up. There is no file write on this path: the
-    // trace file that 0.12.6-0.12.9 opened here was itself what reset the
-    // machine (stage 1, which differed only by not calling it, survived).
-    NTRACE("RTL8192EEAirport: start:1 begin\n");
-    int stageLimit = nativeStageLimit();
-    NTRACE("RTL8192EEAirport: stage limit %d\n", stageLimit);
-    // Stage N stops after checkpoint N; stage 13 is the full bring-up.
-    if (stageLimit < 3) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:1\n");
-        return false;
-    }
     // IO80211Controller::start() builds its controller monitor and reporter
-    // legend through getLogger() and getWorkQueue(). Both must already
-    // exist: a null logger fails IO80211ControllerMonitor and a null
-    // IO80211WorkQueue fails addReporterLegend(), and either one makes
-    // super::start() return false before the service registers.
+    // legend through getLogger() and getWorkQueue(). Both must already exist.
     if (!nativeInitLogs()) {
-        NTRACE("RTL8192EE: nativeInitLogs failed");
+        IOLog("RTL8192EEAirport: nativeInitLogs failed\n");
+        nativeReleaseLogs();
         return false;
     }
-    NTRACE("RTL8192EEAirport: start:2 logs ready\n");
-    if (stageLimit < 4) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:2\n");
-        // Route through fail:, which drops the corecapture pipes and the work
-        // queue only after super::stop(): the base still consults
-        // getLogger()/getWorkQueue() while it tears down, so releasing them
-        // first (as this branch used to) hands it null or freed objects.
-        goto fail;
-    }
-    if (stageLimit == 4)
-        NTRACE("RTL8192EEAirport: start:4 no-logger diagnostic, super::start must refuse\n");
 #endif
     if (!super::start(provider)) {
+        IOLog("RTL8192EE: super::start failed\n");
 #ifdef RTL8192EE_NATIVE
-        if (stageLimit == 4) {
-            // Expected: createIOReporters() found no logger, the controller
-            // monitor refused to build, and start() returned false before
-            // the command gate, the timers, the RNG agent and the frame
-            // pool. Surviving to the "bail" line below means the prologue
-            // and the monitor's logger check are not the reset.
-            NTRACE("RTL8192EEAirport: start:4 no-logger bail, super::start refused\n");
-            // No nativeReleaseLogs() here: the base stored the null logger
-            // in its process-global slot and the instance never started, so
-            // free() owns the teardown. Every restage reboots anyway.
-            return false;
-        }
+        // Release only what nativeInitLogs() built and return; IOKit owns
+        // unwinding a failed start() without calling super::stop().
+        nativeReleaseLogs();
 #endif
-        NTRACE("RTL8192EE: super::start failed");
-        // Same reason: stop() releases them, after super::stop().
         return false;
     }
-#ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:3 super::start ok\n");
-    if (stageLimit == 4) {
-        // A null logger is supposed to make createIOReporters() fail. If
-        // start() succeeds anyway, the monitor does not need a logger and
-        // this build's premise is wrong; say so rather than trust a silent
-        // success and leave a half-built controller running.
-        NTRACE("RTL8192EEAirport: start:4 UNEXPECTED super::start ok with no logger\n");
-        return true;
-    }
-    if (stageLimit == 5) {
-        // Hold for two seconds after super::start() returns so the probe's
-        // live kernel-log stream has the start:3 breadcrumb on disk before
-        // the teardown runs. The reset itself leaves no panic report and no
-        // unified log entry on disk, and IOLog never reaches kern.msgbuf, so
-        // a line that has not been streamed and synced is a line lost.
-        IOSleep(2000);
-        NTRACE("RTL8192EEAirport: start:5 teardown begins\n");
-    }
-    if (stageLimit < 6) {
-        NTRACE("RTL8192EEAirport: stage limit stops in the stage-5 teardown\n");
-        goto fail;
-    }
-#endif
 
     fPciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (!fPciDevice) {
-        NTRACE("RTL8192EE: provider is not IOPCIDevice");
+        IOLog("RTL8192EE: provider is not IOPCIDevice\n");
         super::stop(provider);
         return false;
     }
     fPciDevice->retain();
 
-    IOLog("RTL8192EE v0.11.0: attaching to PCI %04x:%04x\n",
+#ifdef RTL8192EE_NATIVE
+    IOLog("RTL8192EEAirport: attaching to PCI %04x:%04x\n",
           fPciDevice->configRead16(kIOPCIConfigVendorID),
           fPciDevice->configRead16(kIOPCIConfigDeviceID));
+#else
+    IOLog("RTL8192EE: attaching to PCI %04x:%04x\n",
+          fPciDevice->configRead16(kIOPCIConfigVendorID),
+          fPciDevice->configRead16(kIOPCIConfigDeviceID));
+#endif
 
     if (!pciInit()) {
-        NTRACE("RTL8192EE: pciInit failed");
+        IOLog("RTL8192EE: pciInit failed\n");
         goto fail;
     }
-#ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:5 pciInit ok\n");
-    if (stageLimit < 7) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:5\n");
-        goto fail;
-    }
-#endif
 
     fChipVersion = readChipVersion();
     IOLog("RTL8192EE: chip version raw 0x%04x\n", fChipVersion);
 
-#ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:6 hwBringUp begin\n");
-#endif
     hwBringUp();
-#ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:7 hwBringUp done\n");
-    if (stageLimit < 8) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:7\n");
-        goto fail;
-    }
-#endif
 
 #ifdef RTL8192EE_NATIVE
     fAirIf = nullptr;
     fEthIf = nullptr;
     fNativeGate = nullptr;
     fNativePower = false;
+    fNativeStopping = false;
+    fNativeDriverAnnounced = false;
     fWclBssInfoLen = 0;
     fBeaconTimer = nullptr;
     fApBeacons = 0;
     fLastApBeacons = 0;
     fBeaconIdle = 0;
     // WCL gate operations (prepareBSDInterface and link-state updates) must
-    // run while IO80211Controller's own work queue gate is held. The
-    // upstream driver keeps a private IOCommandGate on that work queue; do
-    // the same instead of relying on IONetworkController's gate, which lives
-    // on our separate data-path workloop.
+    // run while IO80211Controller's own work queue gate is held.
     if (IO80211WorkQueue *wq = getWorkQueue()) {
         fNativeGate = IOCommandGate::commandGate(this);
         if (fNativeGate) {
             if (wq->addEventSource(fNativeGate) == kIOReturnSuccess) {
                 fNativeGate->enable();
-                NTRACE("RTL8192EEAirport: native gate on IO80211 work queue\n");
             } else {
                 fNativeGate->release();
                 fNativeGate = nullptr;
@@ -380,42 +313,35 @@ bool RTL8192EE::start(IOService *provider) {
         }
     }
     if (!fNativeGate)
-        NTRACE("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
-    NTRACE("RTL8192EEAirport: start:8 gate ready\n");
-    if (stageLimit < 9) {
-        NTRACE("RTL8192EEAirport: stage limit stops after start:8\n");
-        goto fail;
-    }
-    NTRACE("RTL8192EEAirport: start:9 attach skywalk\n");
+        IOLog("RTL8192EEAirport: no IO80211 work queue gate, falling back to controller gate\n");
     if (!nativeAttachSkywalk()) {
-        NTRACE("RTL8192EE: nativeAttachSkywalk failed");
+        IOLog("RTL8192EEAirport: nativeAttachSkywalk failed\n");
         goto fail;
     }
-    NTRACE("RTL8192EEAirport: start:10 skywalk attached\n");
 #else
     if (!publishOurMediumDictionary()) {
-        NTRACE("RTL8192EE: publishMediumDictionary failed");
+        IOLog("RTL8192EE: publishMediumDictionary failed\n");
         goto fail;
     }
     if (!attachNetInterface()) {
-        NTRACE("RTL8192EE: attachNetInterface failed");
+        IOLog("RTL8192EE: attachNetInterface failed\n");
         goto fail;
     }
 #endif
 
     registerService();
 #ifdef RTL8192EE_NATIVE
-    NTRACE("RTL8192EEAirport: start:11 registered\n");
+    IOLog("RTL8192EEAirport: started\n");
+#else
+    IOLog("RTL8192EE: started\n");
 #endif
-    IOLog("RTL8192EE: started v0.11.0. Tables applied, radio tuned, passive listen on enable. "
-          "Link stays DOWN until setdata.\n");
     return true;
 
 fail:
+    // Stop the chip before anything is freed or unmapped.
+    maskInterrupts();
+    hwQuiesce();
 #ifdef RTL8192EE_NATIVE
-    // Release the BSD/skywalk side first, but keep the corecapture pipes and
-    // IO80211 work queue alive: IO80211Controller::stop() still calls
-    // getLogger()/getWorkQueue(), so they must outlive super::stop().
     nativeDetachSkywalk();
 #endif
     destroyInterruptSource();
@@ -426,14 +352,36 @@ fail:
         fPciDevice = nullptr;
     }
     super::stop(provider);
-#ifdef RTL8192EE_NATIVE
-    nativeReleaseLogs();
-#endif
     return false;
 }
 
+#ifdef RTL8192EE_NATIVE
+bool RTL8192EE::willTerminate(IOService *provider, IOOptionBits options) {
+    fNativeStopping = true;
+    // Notify airportd / IO80211ControllerMonitor while fAirIf is still active
+    // (before IOKit terminates child services and stops fAirIf).
+    if (fAirIf && fNativeDriverAnnounced) {
+        fNativeDriverAnnounced = false;
+        nativePostDriverAvailable(false);
+    }
+    return super::willTerminate(provider, options);
+}
+#endif
+
 void RTL8192EE::stop(IOService *provider) {
-    NTRACE("RTL8192EE: stop");
+#ifdef RTL8192EE_NATIVE
+    fNativeStopping = true;
+    // Wait briefly for any in-flight scan/join worker thread to exit before
+    // quiescing hardware and freeing DMA rings.
+    for (int i = 0; i < 150 && (fNativeScanBusy || fNativeJoinBusy); i++)
+        IOSleep(20);
+    maskInterrupts();
+    hwQuiesce();
+    nativeDetachSkywalk();
+    destroyInterruptSource();
+    freeDmaRings();
+    super::stop(provider);
+#else
     maskInterrupts();
     // v0.9.3: quiesce the chip BEFORE freeing ring memory. Previously the
     // DMA engines kept running against the rings we were about to free, so
@@ -442,9 +390,6 @@ void RTL8192EE::stop(IOService *provider) {
     hwQuiesce();
     destroyInterruptSource();
     freeDmaRings();
-#ifdef RTL8192EE_NATIVE
-    nativeDetachSkywalk();
-#else
     if (fNetIf) {
         detachInterface(fNetIf);
         fNetIf->release();
@@ -456,16 +401,15 @@ void RTL8192EE::stop(IOService *provider) {
         fPciDevice->release();
         fPciDevice = nullptr;
     }
+#ifndef RTL8192EE_NATIVE
     // Workloop was created by createWorkLoop() and is owned by the
     // superclass machinery; do not release here (super::stop handles it).
     fWorkLoop = nullptr;
-    fRegs = nullptr;
-    super::stop(provider);
-#ifdef RTL8192EE_NATIVE
-    // IO80211Controller::stop()/free() still consult getLogger() and
-    // getWorkQueue(), so drop them only after the superclass is done.
-    nativeReleaseLogs();
 #endif
+    fRegs = nullptr;
+    // On the native path, nativeReleaseLogs() and OSSafeReleaseNULL(fWorkLoop)
+    // run in free() AFTER super::free() so IO80211Controller::free() and
+    // IONetworkController::free() can detach their event sources cleanly.
 }
 
 // ---------------------------------------------------------------------------
@@ -742,10 +686,8 @@ bool RTL8192EE::hwBringUp() {
               (UInt8)(regRead8(REG_APS_FSMCO + 1) | 0x80));
     IOSleep(100);
 
-    if (!chipPowerOn()) {
-        NTRACE("RTL8192EE: chipPowerOn reported failure (continuing, link will stay down)");
-    }
-    NTRACE("RTL8192EE: hw:1 power-on done");
+    if (!chipPowerOn())
+        IOLog("RTL8192EE: chipPowerOn reported failure (continuing, link will stay down)\n");
 
     if (!fHasMac) {
         if (!readMacAddress()) {
@@ -757,25 +699,24 @@ bool RTL8192EE::hwBringUp() {
         IOLog("RTL8192EE: MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
               fMacAddr.bytes[0], fMacAddr.bytes[1], fMacAddr.bytes[2],
               fMacAddr.bytes[3], fMacAddr.bytes[4], fMacAddr.bytes[5]);
+#ifdef RTL8192EE_NATIVE
+        fNativeHwMacAddr = fMacAddr;
+#endif
     }
 
     fFirmwareLoaded = false;
     if (!downloadFirmware()) {
-        NTRACE("RTL8192EE: firmware download FAILED - interface will attach but link stays down");
+        IOLog("RTL8192EE: firmware download FAILED - interface will attach but link stays down\n");
     } else {
-        NTRACE("RTL8192EE: firmware ready (fw ver %u)", fFwVersion);
+        IOLog("RTL8192EE: firmware ready (fw ver %u)\n", fFwVersion);
     }
-    NTRACE("RTL8192EE: hw:2 firmware step done");
 
     // BB prologue (in rfEnable), MAC/BB/RF tables, then the final radio
     // tune, as in Linux.
-    if (!rfEnable()) {
-        NTRACE("RTL8192EE: rfEnable reported failure (continuing deaf, link stays down)");
-    }
-    NTRACE("RTL8192EE: hw:3 rfEnable done");
+    if (!rfEnable())
+        IOLog("RTL8192EE: rfEnable reported failure (continuing deaf, link stays down)\n");
     lltInit();
     hwConfigureMac();
-    NTRACE("RTL8192EE: hw:4 MAC configured");
     if (!macTables()) {
         IOLog("RTL8192EE: MAC tables failed (continuing)\n");
     }
@@ -786,7 +727,6 @@ bool RTL8192EE::hwBringUp() {
         IOLog("RTL8192EE: RF tables failed (continuing)\n");
     }
     rfFinishRadio();
-    NTRACE("RTL8192EE: hw:5 tables and radio tune done");
 
     if (!fTxRingMem || !fRxRingMem) {
         if (!allocDmaRings()) {
@@ -797,7 +737,6 @@ bool RTL8192EE::hwBringUp() {
         resetRxRing();
     }
     programDescriptorAddresses();
-    NTRACE("RTL8192EE: hw:6 DMA rings ready");
     if (!fInterruptSrc && !createInterruptSource()) {
         IOLog("RTL8192EE: interrupt source registration failed (continuing, polling only)\n");
     } else {
@@ -1222,7 +1161,7 @@ UInt32 RTL8192EE::rfSerialRead(int path, UInt32 offset) {
     UInt32 rbpi  = (path == 0) ? RFPGA0_XA_HSPIREADBACK : RFPGA0_XB_HSPIREADBACK;
     UInt32 base = bbRead(RFPGA0_XA_HSSIPARA2, MASKDWORD);
     UInt32 t2 = (path == 0) ? base : bbRead(hssi2, MASKDWORD);
-    t2 = (t2 & ~BLSSIREADADDRESS) | (offset << 23) | BLSSIREADEDGE;
+    t2 = (t2 & ~(UInt32)BLSSIREADADDRESS) | (offset << 23) | BLSSIREADEDGE;
     bbWrite(RFPGA0_XA_HSSIPARA2, MASKDWORD, base & ~BLSSIREADEDGE);
     bbWrite(hssi2, MASKDWORD, t2);
     IODelay(20);
@@ -2053,22 +1992,18 @@ IOReturn RTL8192EE::txMgmtFrameQ(const UInt8 *frame, UInt32 len, bool unicast,
     // (Callers own fTxMgmtSeq: the frame already carries its sequence.)
     fTxMgmtWp = (UInt16)((wp + 1) % entries);
     regWrite16(REG_MGQ_TXBD_IDX, fTxMgmtWp);
+    fTxMgmtSubmitted++;
+#ifdef RTL8192EE_DEBUG
     UInt32 after = regRead32(REG_MGQ_TXBD_IDX);
     IOLog("RTL8192EE: MGMT TX queued (idx=%u seq=%u len=%u ucast=%d TXPAUSE=0x%02x MGQ IDX=0x%08x)\n",
           idx, seq, txLen, unicast ? 1 : 0, regRead8(REG_TXPAUSE), after);
-    fTxMgmtSubmitted++;
-    // The data guard was armed before the doorbell (see above); MGNTDOK is
-    // the only thing that clears it.
-    // Page/queue health sample: FIFOPAGE is the vendor's free-page view,
-    // TXPKT_EMPTY reports per-queue packet buffers. Comparing these across
-    // frames tells us whether the FW reclaims pages (leak) or the ring
-    // simply stops being fetched (wedge).
     if (fTxMgmtSubmitted <= 4 || (fTxMgmtSubmitted & 0x1F) == 0) {
         IOLog("RTL8192EE: TX diag n=%u wp=%u rp=%u fifopage=0x%08x empty=0x%08x rqpn=0x%08x\n",
               fTxMgmtSubmitted, fTxMgmtWp, (after >> 16) & 0xFFF,
               regRead32(REG_FIFOPAGE), regRead32(REG_TXPKT_EMPTY),
               regRead32(REG_RQPN));
     }
+#endif
     return kIOReturnSuccess;
 }
 
@@ -2110,9 +2045,9 @@ bool RTL8192EE::sendH2C(UInt8 elementId, UInt32 len, const UInt8 *data) {
         memcpy(boxextcontent, data + 3, len - 3);
     }
     if (len > 3)
-        for (int i = 0; i < 4; i++)
+        for (UInt32 i = 0; i < 4; i++)
             regWrite8(extReg + i, boxextcontent[i]);
-    for (int i = 0; i < 4; i++)
+    for (UInt32 i = 0; i < 4; i++)
         regWrite8(boxReg + i, boxcontent[i]);
     fH2CBoxNum = (UInt8)((boxnum + 1) & 3);
     IOLog("RTL8192EE: H2C id=%u len=%u box=%u sent\n", elementId, len, boxnum);
@@ -2326,7 +2261,7 @@ IOReturn RTL8192EE::labProbeLinked(UInt32 mode) {
     fTxRateId = 0x13;
 
     if (mode & 1) {
-        for (int i = 0; i < 6; i++) {
+        for (UInt32 i = 0; i < 6; i++) {
             regWrite8(REG_MACID + i, fMacAddr.bytes[i]);
             regWrite8(REG_BSSID + i, fConnectBssid[i]);
         }
@@ -2425,7 +2360,7 @@ void RTL8192EE::setDataLink(bool up) {
         // write at +4 also touched the two reserved bytes after each address
         // (0x616/0x617, 0x61E/0x61F). Linux writes these byte-wise; do the
         // same so the link-up sequence cannot perturb adjacent WMAC state.
-        for (int i = 0; i < 6; i++) {
+        for (UInt32 i = 0; i < 6; i++) {
             regWrite8(REG_MACID + i, m6[i]);
             regWrite8(REG_BSSID + i, b6[i]);
         }
@@ -2496,6 +2431,10 @@ bool RTL8192EE::sweepChannels(UInt32 dwellMs) {
         return false;
     UInt32 saved = fChannel ? fChannel : 1;
     for (UInt32 ch = 1; ch <= 13; ch++) {
+#ifdef RTL8192EE_NATIVE
+        if (fNativeStopping)
+            return false;
+#endif
         setChannel(ch);
         sendProbeRequest();
         IOSleep(dwellMs ? dwellMs : 100);
@@ -2636,7 +2575,7 @@ IOReturn RTL8192EE::connectSsidInternal(const char *ssid, UInt8 ssidLen,
         bzero(fConnectBssid, sizeof(fConnectBssid));
     if (!bssid) {
         IOLog("RTL8192EE: connect: SSID not in scan cache\n");
-        fConnectTxKr = kIOReturnNotFound;
+        fConnectTxKr = (UInt32)kIOReturnNotFound;
         return kIOReturnNotFound;
     }
     memcpy(fAssocBssid, bssid, 6);
@@ -2744,7 +2683,7 @@ IOReturn RTL8192EE::connectSsidInternal(const char *ssid, UInt8 ssidLen,
         auth[22] = (UInt8)((seq << 4) & 0xF0);
         auth[23] = (UInt8)((seq >> 4) & 0xFF);
         kr = txMgmtFrame(auth, 30, true);
-        fConnectTxKr = kr;
+        fConnectTxKr = (UInt32)kr;
         if (kr != kIOReturnSuccess)
             return kr;
         fTxMgmtSeq = (UInt16)((seq + 1) & 0xFFF);
@@ -3144,17 +3083,21 @@ void RTL8192EE::handleInterrupt() {
     }
     if (isr & IMR_BEDOK) {
         fTxBeDone++;
+#ifdef RTL8192EE_DEBUG
         bool beDone = fDataBeInFlight;
-        fDataBeInFlight = false;
         IOLog("RTL8192EE: BE TX done #%u HISR=0x%08x%s\n", fTxBeDone, isr,
               beDone ? " (BE guard released)" : "");
+#endif
+        fDataBeInFlight = false;
     }
     if (isr & IMR_MGNTDOK) {
         fTxMgmtOk++;
+#ifdef RTL8192EE_DEBUG
         bool dataDone = fDataTxInFlight;
-        fDataTxInFlight = false;
         IOLog("RTL8192EE: MGMT TX done #%u HISR=0x%08x%s\n", fTxMgmtOk, isr,
               dataDone ? " (data guard released)" : "");
+#endif
+        fDataTxInFlight = false;
     }
     // Throttled: first 8, then every 16384th (storm-proof).
     if (fIntrCount <= 8 || (fIntrCount & 0x3FFF) == 0)
@@ -3508,6 +3451,7 @@ void RTL8192EE::handleDataFrame(const UInt8 *mpdu, UInt32 len,
     }
 
     fRxData++;
+#ifdef RTL8192EE_DEBUG
     if (llc[6] == 0x08 && llc[7] == 0x06 && paylen >= 28) {
         const UInt8 *arp = llc + 8;
         if (arp[6] == 0x00 && arp[7] == 0x02)
@@ -3567,6 +3511,7 @@ void RTL8192EE::handleDataFrame(const UInt8 *mpdu, UInt32 len,
             }
         }
     }
+#endif
     if (!fNetIf || !fAssociated || fDataMode < 1)
         return;
     mbuf_t m = nullptr;
@@ -3623,9 +3568,11 @@ void RTL8192EE::parseRxBuffer(UInt32 idx) {
     fRxFrames++;
     if (crcErr || icvErr || len < 24 || len > RTL8192EE_RX_BUF_SIZE - 64) {
         fRxDrop++;
+#ifdef RTL8192EE_DEBUG
         if (fRxFrames <= 12 || (fRxFrames & 0x3F) == 0)
             IOLog("RTL8192EE: RX drop len=%u crcErr=%d icvErr=%d\n",
                   len, crcErr ? 1 : 0, icvErr ? 1 : 0);
+#endif
         return;
     }
     UInt8 *mpdu = buf + 24 + drvinfo + shift; // 24B rx_desc + drvinfo + shift
@@ -3880,42 +3827,32 @@ void RTL8192EE::fillDebug(RTL8192EEDebug *d) {
 // ---------------------------------------------------------------------------
 
 bool RTL8192EE::createWorkLoop() {
-#ifdef RTL8192EE_NATIVE
-    // One work queue serves both the base's WCL machinery and our data path.
-    // Creating a separate IOWorkLoop here (as the Ethernet build does) makes
-    // getWorkLoop() return an object whose vtable lacks IO80211WorkQueue's
-    // commandSleep/commandWakeup/enableAllInterrupts slots, which the base
-    // calls during start().
-    if (!fNativeWorkQueue)
-        fNativeWorkQueue = IO80211WorkQueue::workQueue();
-    fWorkLoop = fNativeWorkQueue;
-    return fNativeWorkQueue != nullptr;
-#else
-    fWorkLoop = IOWorkLoop::workLoop();
+    if (!fWorkLoop)
+        fWorkLoop = IOWorkLoop::workLoop();
     return (fWorkLoop != nullptr);
-#endif
 }
 
 IOWorkLoop *RTL8192EE::getWorkLoop() const {
+    if (fWorkLoop)
+        return fWorkLoop;
 #ifdef RTL8192EE_NATIVE
-    return fNativeWorkQueue ? (IOWorkLoop *)fNativeWorkQueue : fWorkLoop;
+    if (fNativeWorkQueue)
+        return fNativeWorkQueue;
+    return IOService::getWorkLoop();
 #else
-    return fWorkLoop;
+    return nullptr;
 #endif
 }
 
 #ifdef RTL8192EE_NATIVE
 bool RTL8192EE::createWorkQueue() {
     // IO80211Controller::start() asks for a work queue and fails if this
-    // returns false; the reference driver answers with the queue it created
-    // earlier rather than letting the base build a second one.
+    // returns false; keep fNativeWorkQueue separate from fWorkLoop so
+    // IONetworkController gets a real IOWorkLoop (with a non-null getThread())
+    // while IO80211Family gets its IO80211WorkQueue.
     if (!fNativeWorkQueue)
         fNativeWorkQueue = IO80211WorkQueue::workQueue();
-    if (!fNativeWorkQueue)
-        return false;
-    fWorkLoop = fNativeWorkQueue;
-    NTRACE("RTL8192EEAirport: createWorkQueue ok\n");
-    return true;
+    return fNativeWorkQueue != nullptr;
 }
 #endif
 

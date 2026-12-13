@@ -564,6 +564,7 @@ enum apple80211_card_capability
     APPLE80211_CAP_SHORT_GI_20MHZ  = 19,   // CAPABILITY: Short guard interval in 20 MHz
     APPLE80211_CAP_WOW             = 20,   // CAPABILITY: Wake on wireless
     APPLE80211_CAP_TSN             = 21,   // CAPABILITY: WPA with WEP group key
+    APPLE80211_CAP_ASYNC_SCAN      = 46,   // CAPABILITY: Async scan completion event (SCAN_DONE)
 };
 #define APPLE80211_CAP_MAX    63
 

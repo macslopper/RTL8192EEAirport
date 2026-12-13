@@ -430,7 +430,13 @@ struct apple80211_bssid_data
     struct ether_addr    bssid;
 };
 
-#if __IO80211_TARGET >= __MAC_14_0
+#if __IO80211_TARGET >= __MAC_26_0
+struct apple80211_capability_data
+{
+    u_int32_t    version;
+    u_int8_t     capabilities[24];
+};
+#elif __IO80211_TARGET >= __MAC_14_0
 struct apple80211_capability_data
 {
     u_int32_t    version;

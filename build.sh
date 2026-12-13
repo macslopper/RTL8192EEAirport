@@ -1,45 +1,97 @@
 #!/bin/bash
-# Build RTL8192EE.kext using MacKernelSDK (no Xcode project needed).
-# Usage: ./build.sh [--clean]
+# Build RTL8192EEAirport.kext for macOS 26 (Tahoe) x86_64.
+#
+# Usage: ./build.sh [--clean] [--debug] [--fetch-sdk] [--help]
+#   --debug      enable verbose per-packet diagnostic logging (-DRTL8192EE_DEBUG)
+#   --fetch-sdk  clone MacKernelSDK into ./MacKernelSDK if missing, then build
+#   --clean      remove build output directory
+#   --help       show this help
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-DESKTOP="$HOME/Desktop"
-SDK_DIR="$DESKTOP/MacKernelSDK"
-# Prefer the firmware vendored in this repo; fall back to the old Desktop copy.
+BUILD="$SCRIPT_DIR/build"
+KEXT="$BUILD/RTL8192EEAirport.kext"
 FW_BIN="$SCRIPT_DIR/firmware/rtl8192eefw.bin"
-[ -f "$FW_BIN" ] || FW_BIN="$DESKTOP/rtl8192eefw.bin"
+DEBUG_LOG=0
+FETCH_SDK=0
 
-# Allow override: MACKERNELSDK=/path ./build.sh
-if [ -n "${MACKERNELSDK:-}" ]; then SDK_DIR="$MACKERNELSDK"; fi
+usage() {
+  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+  exit 0
+}
 
-if [ ! -d "$SDK_DIR/Headers" ]; then
-  echo "ERROR: MacKernelSDK not found at $SDK_DIR" >&2
-  echo "Clone it next to this folder or set MACKERNELSDK=" >&2
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --clean)
+      rm -rf "$BUILD"
+      echo "cleaned $BUILD"
+      exit 0
+      ;;
+    --debug)
+      DEBUG_LOG=1
+      shift
+      ;;
+    --fetch-sdk)
+      FETCH_SDK=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      echo "error: unknown argument '$1' (run $0 --help)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+find_sdk() {
+  local candidate
+  for candidate in \
+    "${MACKERNELSDK:-}" \
+    "$SCRIPT_DIR/MacKernelSDK" \
+    "$SCRIPT_DIR/../MacKernelSDK" \
+    "$HOME/Desktop/MacKernelSDK"; do
+    if [ -n "$candidate" ] && [ -d "$candidate/Headers" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+SDK_DIR="$(find_sdk || true)"
+if [ -z "$SDK_DIR" ] && [ "$FETCH_SDK" -eq 1 ]; then
+  echo "Cloning acidanthera/MacKernelSDK into $SCRIPT_DIR/MacKernelSDK..."
+  git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git "$SCRIPT_DIR/MacKernelSDK"
+  SDK_DIR="$SCRIPT_DIR/MacKernelSDK"
+fi
+
+if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR/Headers" ]; then
+  echo "ERROR: MacKernelSDK not found." >&2
+  echo "Run './build.sh --fetch-sdk' or set MACKERNELSDK=/path/to/MacKernelSDK" >&2
   exit 1
 fi
+
 if [ ! -f "$FW_BIN" ]; then
   echo "ERROR: firmware not found at $FW_BIN" >&2
   exit 1
-fi
-
-if [ "${1:-}" = "--clean" ]; then
-  rm -rf "$SCRIPT_DIR/build" "$SCRIPT_DIR/RTL8192EE.kext"
-  echo "cleaned"
-  exit 0
 fi
 
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 echo "SDKROOT=$SDKROOT"
 echo "MacKernelSDK=$SDK_DIR"
 
-BUILD="$SCRIPT_DIR/build"
-KEXT="$BUILD/RTL8192EE.kext"
+if [ -e "$KEXT" ] && [ ! -O "$KEXT" ]; then
+  echo "error: $KEXT is owned by $(stat -f '%Su' "$KEXT"), not by you" >&2
+  echo "       one-time fix: sudo chown -R $(id -u):$(id -g) \"$BUILD\"" >&2
+  exit 1
+fi
+
 rm -rf "$BUILD"
 mkdir -p "$BUILD" "$KEXT/Contents/MacOS" "$KEXT/Contents/Resources"
 
-# --- 1. Embed firmware as C array (kernel cannot read files) ---
-echo "Embedding firmware ($FW_BIN, $(stat -f%z "$FW_BIN" 2>/dev/null || stat -c%s "$FW_BIN") bytes)..."
+# --- 1. Embedded firmware ---
 python3 - "$FW_BIN" "$BUILD/FirmwareEmbedded.cpp" <<'PYEOF'
 import sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -57,78 +109,101 @@ with open(dst, 'w') as f:
     f.write('};\n')
     f.write('extern const UInt32 gRTL8192EEFwLen = %d;\n' % len(data))
     f.write('} // extern "C"\n')
-print('firmware bytes:', len(data))
 PYEOF
 
-# --- 1b. Generate kmod_info.c (mandatory _kmod_info symbol) ---
-# Xcode normally generates this; without it kmutil fails with
-# "kexts must have a _kmod_info symbol". Source of truth: Info.plist.
-BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SCRIPT_DIR/Info.plist")"
-BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SCRIPT_DIR/Info.plist")"
+# --- 2. kmod_info (bundle id / version from native/Info.plist) ---
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SCRIPT_DIR/native/Info.plist")"
+BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SCRIPT_DIR/native/Info.plist")"
 echo "BUNDLE_ID=$BUNDLE_ID BUNDLE_VER=$BUNDLE_VER"
-python3 - "$SCRIPT_DIR/kmod_info.c.template" "$BUILD/kmod_info.c" "$BUNDLE_ID" "$BUNDLE_VER" <<'PYEOF'
-import sys
-tpl, dst, bid, bver = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-src = open(tpl).read()
-lines = []
-for line in src.splitlines(keepends=True):
-    if line.startswith('KMOD_EXPLICIT_DECL('):
-        line = 'KMOD_EXPLICIT_DECL(%s, "%s", RTL8192EE_kmod_start, RTL8192EE_kmod_stop)\n' % (bid, bver)
-    lines.append(line)
-open(dst, 'w').write(''.join(lines))
-print('wrote', dst)
-PYEOF
-CXXFLAGS=(
+cat > "$BUILD/kmod_info.c" <<EOF
+#include <mach/mach_types.h>
+#include <mach/kmod.h>
+
+kern_return_t RTL8192EEAirport_kmod_start(kmod_info_t *ki, void *data);
+kern_return_t RTL8192EEAirport_kmod_stop(kmod_info_t *ki, void *data);
+
+kern_return_t RTL8192EEAirport_kmod_start(kmod_info_t *ki, void *data) {
+    (void)ki; (void)data;
+    return KERN_SUCCESS;
+}
+
+kern_return_t RTL8192EEAirport_kmod_stop(kmod_info_t *ki, void *data) {
+    (void)ki; (void)data;
+    return KERN_SUCCESS;
+}
+
+__private_extern__ int _kext_apple_cc = __APPLE_CC__;
+
+KMOD_EXPLICIT_DECL($BUNDLE_ID, "$BUNDLE_VER", RTL8192EEAirport_kmod_start, RTL8192EEAirport_kmod_stop)
+EOF
+
+COMMON_FLAGS=(
   -arch x86_64
-  -mkernel -fapple-kext
+  -mkernel
   -nostdinc
   -isysroot "$SDKROOT"
   -I"$SDK_DIR/Headers"
+  -I"$SCRIPT_DIR"
+  -I"$SCRIPT_DIR/native/include"
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT
-  -fno-exceptions -fno-rtti -fno-common -fno-builtin -fno-stack-protector
-  -O2 -std=gnu++14 -Wall -Wextra -Wno-unused-parameter
+  -D__PRIVATE_SPI__
+  -DRTL8192EE_NATIVE
+  -DRTL8192EE=RTL8192EEAirport
+  -DRTL8192EEUserClient=RTL8192EEAirportUserClient
+  -D__IO80211_TARGET=__MAC_11_0
+  -fno-common -fno-builtin -fno-stack-protector
+  -O2 -Wall -Wextra -Wno-unused-parameter
 )
+if [ "$DEBUG_LOG" -eq 1 ]; then
+  COMMON_FLAGS+=(-DRTL8192EE_DEBUG)
+fi
+
+CFLAGS=("${COMMON_FLAGS[@]}" -std=gnu11)
+CXXFLAGS=(
+  "${COMMON_FLAGS[@]}"
+  -fapple-kext -fno-exceptions -fno-rtti
+  -std=gnu++14 -Wno-invalid-offsetof -Wno-inconsistent-missing-override
+)
+
 echo "Compiling RTL8192EE.cpp..."
 clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/RTL8192EE.cpp" -o "$BUILD/RTL8192EE.o"
+echo "Compiling RTL8192EE_wpa.cpp..."
 clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/RTL8192EE_wpa.cpp" -o "$BUILD/RTL8192EE_wpa.o"
 echo "Compiling RTL8192EE_tables.cpp..."
 clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/RTL8192EE_tables.cpp" -o "$BUILD/RTL8192EE_tables.o"
 echo "Compiling RTL8192EEUserClient.cpp..."
 clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/RTL8192EEUserClient.cpp" -o "$BUILD/RTL8192EEUserClient.o"
+echo "Compiling native/RTL8192EEAirport.cpp..."
+clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/native/RTL8192EEAirport.cpp" -o "$BUILD/RTL8192EEAirport.o"
 echo "Compiling FirmwareEmbedded.cpp..."
 clang++ "${CXXFLAGS[@]}" -c "$BUILD/FirmwareEmbedded.cpp" -o "$BUILD/FirmwareEmbedded.o"
 echo "Compiling kmod_info.c..."
-clang "${CXXFLAGS[@]}" -std=gnu11 -c "$BUILD/kmod_info.c" -o "$BUILD/kmod_info.o"
+clang "${CFLAGS[@]}" -c "$BUILD/kmod_info.c" -o "$BUILD/kmod_info.o"
 
-# --- 3. Link as kext bundle ---
 echo "Linking..."
 clang++ -arch x86_64 -bundle -mkernel -fapple-kext -nostdlib \
   -isysroot "$SDKROOT" \
   -Xlinker -kext \
-  "$BUILD/RTL8192EE.o" "$BUILD/RTL8192EE_wpa.o" "$BUILD/RTL8192EE_tables.o" "$BUILD/RTL8192EEUserClient.o" "$BUILD/FirmwareEmbedded.o" "$BUILD/kmod_info.o" \
+  "$BUILD/RTL8192EE.o" "$BUILD/RTL8192EE_wpa.o" "$BUILD/RTL8192EE_tables.o" \
+  "$BUILD/RTL8192EEUserClient.o" "$BUILD/RTL8192EEAirport.o" \
+  "$BUILD/FirmwareEmbedded.o" "$BUILD/kmod_info.o" \
   "$SDK_DIR/Library/x86_64/libkmod.a" \
-  -o "$KEXT/Contents/MacOS/RTL8192EE"
+  -o "$KEXT/Contents/MacOS/RTL8192EEAirport"
 
-# --- 4. Bundle metadata + firmware copy (reference) ---
-cp "$SCRIPT_DIR/Info.plist" "$KEXT/Contents/Info.plist"
+cp "$SCRIPT_DIR/native/Info.plist" "$KEXT/Contents/Info.plist"
 cp "$FW_BIN" "$KEXT/Contents/Resources/rtl8192eefw.bin"
-# NOTE: keep dev ownership here. root:wheel + codesign happens only in
-# install_test.sh (needs your password). Do not sudo-chown during build.
 
-# A library that exports a needed symbol but is absent from
-# OSBundleLibraries makes AuxKC staging fail with "Failed to bind ...".
-if [ -x "$SCRIPT_DIR/tools/check-kext-libs.sh" ]; then
-    "$SCRIPT_DIR/tools/check-kext-libs.sh" "$KEXT" || {
-        echo "error: $KEXT cannot be staged; fix OSBundleLibraries" >&2
-        exit 1
-    }
-fi
+plutil -lint "$KEXT/Contents/Info.plist"
+"$SCRIPT_DIR/tools/check-kext-libs.sh" "$KEXT" || {
+  echo "error: $KEXT cannot be staged; fix OSBundleLibraries" >&2
+  exit 1
+}
 
 echo ""
 echo "Built: $KEXT"
-file "$KEXT/Contents/MacOS/RTL8192EE"
+file "$KEXT/Contents/MacOS/RTL8192EEAirport"
 echo ""
-echo "Validate with:"
-echo "  plutil -lint $KEXT/Contents/Info.plist"
-echo "  kmutil print-diagnostics -p $KEXT --no-resolve-dependencies"
-echo "(expect only 'Bad code signature' until ad-hoc signed in install_test.sh)"
+echo "Next steps:"
+echo "  1. sudo ./install.sh stage"
+echo "  2. Reboot macOS"
+echo "  3. sudo ./install.sh load"
