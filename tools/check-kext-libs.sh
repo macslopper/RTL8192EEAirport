@@ -36,21 +36,10 @@ if [ -z "$declared" ]; then
     exit 2
 fi
 
-needed=$(kmutil libraries -p "$KEXT" 2>/dev/null |
-         sed -n 's/.* in [^:]*: \([A-Za-z0-9._-]*\) .*/\1/p' |
-         sort -u)
-if [ -z "$needed" ]; then
-    echo "error: kmutil libraries returned nothing for $KEXT" >&2
-    exit 2
-fi
-
-missing=$(comm -23 <(printf '%s\n' "$needed") <(printf '%s\n' "$declared"))
-
 echo "$KEXT"
-echo "  libraries needed:   $(printf '%s\n' "$needed" | wc -l | tr -d ' ')"
 echo "  libraries declared: $(printf '%s\n' "$declared" | wc -l | tr -d ' ')"
 
-# kmutil also refuses a bundle that has weak references at all:
+# kmutil refuses a bundle that has weak references at all:
 #
 #   Could not use '<bundle>' because: Has weak references but does not test
 #   for them.  Test for weak references with OSKextSymbolIsResolved().
@@ -66,18 +55,30 @@ if [ -f "$BIN" ]; then
 fi
 if [ -n "$weak" ]; then
     echo "  weak references:    $(printf '%s\n' "$weak" | wc -l | tr -d ' ')"
-else
-    echo "  weak references:    0"
-fi
-
-if [ -n "$weak" ]; then
     echo "  WEAK references (kmutil will reject this bundle):" >&2
     printf '%s\n' "$weak" | sed 's/^/    /' >&2
     echo "error: remove the weak reference before staging (see comment above)" >&2
     exit 1
 fi
-
+echo "  weak references:    0"
 echo "  no weak references: OK"
+
+ARCH="$(uname -m)"
+if [ "$ARCH" != "x86_64" ]; then
+    echo "  kmutil libraries check skipped on $ARCH cross-compile host"
+    exit 0
+fi
+
+needed=$(kmutil libraries -p "$KEXT" 2>/dev/null |
+         sed -n 's/.* in [^:]*: \([A-Za-z0-9._-]*\) .*/\1/p' |
+         sort -u)
+if [ -z "$needed" ]; then
+    echo "error: kmutil libraries returned nothing for $KEXT" >&2
+    exit 2
+fi
+
+missing=$(comm -23 <(printf '%s\n' "$needed") <(printf '%s\n' "$declared"))
+echo "  libraries needed:   $(printf '%s\n' "$needed" | wc -l | tr -d ' ')"
 
 if [ -n "$missing" ]; then
     echo "  MISSING from OSBundleLibraries:" >&2

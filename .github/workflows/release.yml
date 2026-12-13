@@ -1,0 +1,122 @@
+name: Build and Release RTL8192EEAirport
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (defaults to v<CFBundleVersion>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check out MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: MacKernelSDK
+
+      - name: Read bundle version
+        id: meta
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' native/Info.plist)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "release_tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            echo "release_tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Release kext
+        run: |
+          ./build.sh
+          codesign --force --deep --sign - build/RTL8192EEAirport.kext
+          codesign --verify --deep --strict build/RTL8192EEAirport.kext
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/RTL8192EEAirport.kext \
+            "dist/RTL8192EEAirport-${{ steps.meta.outputs.version }}-Release.zip"
+
+      - name: Build Debug kext
+        run: |
+          ./build.sh --debug
+          codesign --force --deep --sign - build/RTL8192EEAirport.kext
+          codesign --verify --deep --strict build/RTL8192EEAirport.kext
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/RTL8192EEAirport.kext \
+            "dist/RTL8192EEAirport-${{ steps.meta.outputs.version }}-Debug.zip"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          shasum -a 256 *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RTL8192EEAirport-${{ steps.meta.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          NOTES_FILE="$(mktemp)"
+          sed -e 's/^            //' \
+              -e "s/__TAG__/${RELEASE_TAG}/g" \
+              -e "s/__VER__/${VERSION}/g" > "$NOTES_FILE" <<'EOF'
+            ## RTL8192EEAirport __TAG__
+
+            Native macOS 26 (Tahoe) `IO80211Family` Wi-Fi driver for Realtek RTL8192EE (`10EC:818B`, `x86_64`).
+
+            ### Downloads
+            - **`RTL8192EEAirport-__VER__-Release.zip`** — Recommended production build.
+            - **`RTL8192EEAirport-__VER__-Debug.zip`** — Built with `-DRTL8192EE_DEBUG` (verbose TX/RX and WCL diagnostic logging).
+            - **`SHA256SUMS.txt`** — SHA-256 checksums for both archives.
+
+            ### Installation (macOS AuxKC)
+            1. Unzip `RTL8192EEAirport.kext`, set ownership to `root:wheel`, and stage into AuxKC:
+               ```bash
+               sudo chown -R root:wheel RTL8192EEAirport.kext
+               sudo chmod -R 755 RTL8192EEAirport.kext
+               sudo kmutil load -z -p RTL8192EEAirport.kext
+               ```
+            2. Reboot macOS when prompted (exit `28`).
+            3. Preload dependencies and load from AuxKC (or use `sudo ./install.sh load` from the repo):
+               ```bash
+               sudo kmutil load -z -b com.apple.driver.corecapture
+               sudo kmutil load -z -b com.apple.iokit.IO80211Family
+               sudo kmutil load -z --load-style start-and-match -b com.macslopper.RTL8192EEAirport
+               ```
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "RTL8192EEAirport ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi
