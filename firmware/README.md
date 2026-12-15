@@ -1,7 +1,9 @@
 # RTL8192EE Firmware
 
-`rtl8192eefw.bin` is the RTL8192EE firmware blob used by the Linux
-`rtlwifi`/`rtl8192ee` driver (GPLv2, © Realtek / Larry Finger et al.).
+`rtl8192eefw.bin` is the redistributable Realtek RTL8192EE binary firmware blob
+from Linux `linux-firmware` (`rtlwifi/rtl8192eefw.bin`), governed by
+[`LICENCE.rtlwifi_firmware.txt`](LICENCE.rtlwifi_firmware.txt)
+(Copyright (c) 2010, Realtek Semiconductor Corporation).
 
 `build.sh` embeds this file into `RTL8192EEAirport.kext` as a C array because
 the kernel cannot read files at runtime. The same blob is also copied to
